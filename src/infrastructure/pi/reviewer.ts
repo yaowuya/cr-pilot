@@ -310,18 +310,42 @@ export function createPiReviewer(options: { sessionFactory?: PiSessionFactory; l
   };
 }
 
+/** 仅识别已验证的官方 DeepSeek Flash；不能按模型名推定代理也支持相同协议。 */
+function isNativeDeepSeekFlash(model: Pick<Model<any>, "api" | "baseUrl" | "id">): boolean {
+  if (model.api !== "openai-completions" || model.id !== "deepseek-flash") return false;
+  try {
+    return new URL(model.baseUrl).origin === "https://api.deepseek.com";
+  } catch {
+    return false;
+  }
+}
+
 /** 默认会话工厂：按已核实的 SDK 签名装配一次隔离的 pi 会话。 */
 async function createRealSession(options: Parameters<PiSessionFactory>[0]): Promise<PiSessionLike> {
   const agentDir = getAgentDir();
-  if (options.repositoryContext) {
-    const sessionOptions = buildRepositorySessionOptions({
-      ...options, agentDir, repositoryContext: options.repositoryContext,
-      settings: readTrustedSettings(agentDir),
-    });
-    const { session } = await createAgentSession({
-      ...sessionOptions,
-      model: await resolveModel(agentDir, options.provider, options.model),
-    });
+  const repositoryContext = options.repositoryContext;
+  if (repositoryContext) {
+    const settings = readTrustedSettings(agentDir);
+    const openRepositorySession = (model: Model<any> | undefined) => {
+      const nativeDeepSeekFlash = model !== undefined && isNativeDeepSeekFlash(model);
+      return createAgentSession({
+        ...buildRepositorySessionOptions({
+          ...options, agentDir, repositoryContext,
+          // 高是 DeepSeek 默认思考级别；已有显式配置（含 off）仍优先。
+          settings: nativeDeepSeekFlash ? { defaultThinkingLevel: "high", ...settings } : settings,
+        }),
+        // 仅在当前仓库会话声明能力，让 SDK 显式发送 thinking 并按原样回传 reasoning_content。
+        model: nativeDeepSeekFlash ? { ...model, reasoning: true } : model,
+      });
+    };
+    const configuredModel = await resolveModel(agentDir, options.provider, options.model);
+    let { session } = await openRepositorySession(configuredModel);
+    const selectedModel = session.model;
+    if (!configuredModel && selectedModel && isNativeDeepSeekFlash(selectedModel)) {
+      // 由 SDK 决定默认模型，不重写其选模顺序。只在发出首条消息前为该模型重建会话。
+      session.dispose();
+      ({ session } = await openRepositorySession(selectedModel));
+    }
     return withUsage(session);
   }
   const loader = new DefaultResourceLoader(
