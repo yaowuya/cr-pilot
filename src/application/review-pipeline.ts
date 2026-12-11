@@ -995,6 +995,7 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
                   systemPrompt: effectiveSystemPrompt + INLINE_COMMENT_CONTRACT,
                   repositoryContext: repositoryWorkspace?.access,
                   onRepositoryToolCall,
+                  diagnosticContext: { projectId: task.projectId, iid: task.iid, batch: repositoryFields.批次, attempt },
                   code: userMessage,
                   context: undefined,
                   signal: AbortSignal.timeout(timeoutMs),
@@ -1093,6 +1094,7 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
           const summary = await reviewer.review({
             // 汇总没有仓库工具，只合并已获得的证据，不能要求调用不存在的工具。
             systemPrompt: ruleSet.systemPrompt + standardsSuffix + SUMMARY_SUFFIX,
+            diagnosticContext: { projectId: task.projectId, iid: task.iid },
             code: batchResults.join("\n\n---\n\n"),
             context: undefined,
             signal: AbortSignal.timeout(timeoutMs),

@@ -100,6 +100,8 @@ export interface ReviewInput {
   repositoryContext?: RepositoryReadAccess;
   /** 可选的工具元数据观察，不进入模型消息；实现方须隔离观察回调异常。 */
   onRepositoryToolCall?: (event: RepositoryToolCallEvent) => void;
+  /** 关联正式评审的诊断日志，不传给模型。 */
+  diagnosticContext?: { projectId: number; iid: number; batch?: string; attempt?: number };
   systemPrompt: string;
   code: string;
   context?: string;

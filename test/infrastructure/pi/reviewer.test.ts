@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createLogger } from "../../../src/shared/logger.ts";
 import { createAgentSession } from "@earendil-works/pi-coding-agent";
 import type { RepositoryReadAccess, RepositoryToolCallEvent } from "../../../src/domain/repository-context.ts";
@@ -131,6 +132,67 @@ test("createPiReviewer 对空文本抛 EmptyReviewError 且仍释放", async () 
     EmptyReviewError,
   );
   assert.equal(disposeCount(), 1);
+});
+
+test("真实 Pi 会话的空评审区分上游错误、输出截断和正常结束无正文", async (t) => {
+  const agentDir = createIsolatedWorkspace();
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.after(() => {
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+  });
+  const baseUrl = "http://127.0.0.1:49219/v1";
+  writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: {
+    fixture: { baseUrl, api: "openai-completions", apiKey: "fixture-api-key", models: [{
+      id: "fixture-model", name: "fixture-model", input: ["text"], reasoning: false,
+      contextWindow: 128_000, maxTokens: 8192,
+    }] },
+  } }));
+
+  for (const fixture of [
+    { stop: "error", kind: "reasoning_content_required", status: 400, detail: "reasoning_content must be passed back" },
+    { stop: "error", kind: "context_limit", status: 400, detail: "prompt is too long" },
+    { stop: "error", kind: "sdk_or_provider_error", streamError: "400 fixture-private-stream-error" },
+    { stop: "length", kind: "output_truncated" },
+    { stop: "stop", kind: "empty_response" },
+  ]) {
+    await t.test(fixture.kind, async (subtest) => {
+      const lines: string[] = [];
+      const logger = createLogger("info", (line) => lines.push(line));
+      let requests = 0;
+      subtest.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+        assert.equal(String(input instanceof Request ? input.url : input), `${baseUrl}/chat/completions`);
+        requests += 1;
+        if (fixture.status) {
+          return Response.json({ error: {
+            type: "invalid_request_error", message: `${fixture.detail}. fixture-private-error fixture-api-key`,
+          } }, { status: fixture.status });
+        }
+        const data = JSON.stringify(fixture.streamError
+          ? { error: { message: fixture.streamError, type: "invalid_request_error" } }
+          : { id: "fixture", object: "chat.completion.chunk", created: 1, model: "fixture-model",
+              choices: [{ index: 0, delta: {}, finish_reason: fixture.stop }] });
+        return new Response(`data: ${data}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      });
+      await assert.rejects(() => createPiReviewer({ logger }).review({
+        systemPrompt: "fixture-private-prompt", code: "fixture-private-diff",
+        provider: "fixture", model: "fixture-model", repositoryContext: repositoryAccess,
+        signal: AbortSignal.timeout(5000),
+        diagnosticContext: { projectId: 7, iid: 2, batch: "1/2", attempt: 3 },
+      }), { name: "EmptyReviewError", message: "pi 返回了空评审文本" });
+      assert.equal(requests, 1, "仅走完整的一轮 Pi SDK 请求，不调用真实 API");
+      const diagnostic = lines.find((line) => line.includes("pi 空评审终态"));
+      assert.ok(diagnostic, "空评审必须记录末轮诊断");
+      assert.ok(diagnostic.includes(`停止原因=${fixture.stop}`), diagnostic);
+      assert.ok(diagnostic.includes(`错误类别=${fixture.kind}`), diagnostic);
+      assert.match(diagnostic, /项目ID=7 MR编号=2 批次=1\/2 尝试次数=3/);
+      if (fixture.status || fixture.streamError) assert.match(diagnostic, /SDK错误码线索=400/);
+      else assert.doesNotMatch(diagnostic, /SDK错误码线索=/);
+      assert.doesNotMatch(lines.join("\n"), /HTTP状态码=|fixture-(?:private|api-key)|must be passed back|prompt is too long/);
+    });
+  }
 });
 
 test("createPiReviewer 在信号已中断时不创建会话直接失败", async () => {
