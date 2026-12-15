@@ -43,15 +43,6 @@ export function apiKeyEnvName(providerName: string): string {
   return `LLM_KEY_${providerName.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
 }
 
-/** 模型默认参数：pi 要求这些字段齐全，缺省用保守值。 */
-const MODEL_DEFAULTS = {
-  input: ["text"],
-  contextWindow: 128000,
-  maxTokens: 8192,
-  reasoning: false,
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-} as const;
-
 /**
  * 由厂商列表构造 models.json 内容（纯函数，便于单测）。
  *
@@ -65,9 +56,11 @@ export function buildModelsJson(providers: readonly LlmProvider[]): ModelsJson |
     const models = provider.models.map<ModelsJsonModel>((id) => ({
       id,
       name: id,
-      ...MODEL_DEFAULTS,
-      input: [...MODEL_DEFAULTS.input],
-      cost: { ...MODEL_DEFAULTS.cost },
+      input: ["text"],
+      contextWindow: provider.modelLimits[id].contextWindow,
+      maxTokens: provider.modelLimits[id].reviewMaxTokens,
+      reasoning: false,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     }));
     result.providers[provider.name] = {
       baseUrl: provider.baseUrl,

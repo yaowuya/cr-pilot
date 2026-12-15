@@ -20,17 +20,21 @@ export function estimateTokens(text: string): number {
 /** 单批 token 预算的安全系数：只使用预算的 85%，为估算误差与 prompt 开销留余量。 */
 const BATCH_THRESHOLD_RATIO = 0.85;
 
+/** 评审请求中单个变更的文本，包含用于估算输入预算的文件头。 */
+export function renderReviewDiff(change: Change): string {
+  return `diff --git a/${change.oldPath} b/${change.newPath}\n${change.diff}`;
+}
+
 /**
  * 把变更列表按 token 预算拆成多批。
  *
- * 规则：整文件塞得下就整文件装箱；单个文件超预算时按 diff 行拆（保留文件路径
- * 元信息）；单行仍超预算时按字符切。`promptOverheadTokens` 是 system/user prompt
- * 与提交信息占用的预算，先扣除再装箱。
+ * 全局输入预算决定何时切文件或长行。模型窗口预算只约束装箱，不会产生额外字符切片。
  */
 export function splitChangesIntoBatches(
   changes: Change[],
   maxTokens: number,
   promptOverheadTokens: number,
+  diffAllowance?: number,
 ): Change[][] {
   const threshold = Math.floor(maxTokens * BATCH_THRESHOLD_RATIO) - promptOverheadTokens;
   if (threshold <= 0) {
@@ -52,20 +56,42 @@ export function splitChangesIntoBatches(
   const batches: Change[][] = [];
   let current: Change[] = [];
   let currentTokens = 0;
+  let currentDiffTokens = 0;
   for (const unit of units) {
     const unitTokens = estimateTokens(unit.diff);
-    if (current.length > 0 && currentTokens + unitTokens > threshold) {
+    const renderedTokens = diffAllowance === undefined ? 0 : estimateTokens(`${renderReviewDiff(unit)}\n\n`);
+    const fitsContext = diffAllowance === undefined || currentDiffTokens + renderedTokens <= diffAllowance;
+    if (current.length > 0 && (!fitsContext || currentTokens + unitTokens > threshold)) {
       batches.push(current);
       current = [];
       currentTokens = 0;
+      currentDiffTokens = 0;
     }
     current.push(unit);
     currentTokens += unitTokens;
+    currentDiffTokens += renderedTokens;
   }
   if (current.length > 0) {
     batches.push(current);
   }
   return batches;
+}
+
+/**
+ * 只将失败批一分为二。优先保留整文件，同一文件只在完整 unified diff 块之间切分，
+ * 避免把没有行号的残片当作可定位的评审证据。单个块无法安全再拆时交给调用方报告。
+ */
+export function bisectReviewBatch(batch: Change[]): [Change[], Change[]] | undefined {
+  if (batch.length > 1) {
+    const middle = Math.ceil(batch.length / 2);
+    return [batch.slice(0, middle), batch.slice(middle)];
+  }
+  const change = batch[0];
+  if (!change) return undefined;
+  const hunks = [...change.diff.matchAll(/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/gm)];
+  if (hunks.length < 2) return undefined;
+  const offset = hunks[Math.floor(hunks.length / 2)].index;
+  return [[{ ...change, diff: change.diff.slice(0, offset) }], [{ ...change, diff: change.diff.slice(offset) }]];
 }
 
 /** 把单个超预算文件按 diff 行拆成多个保留元信息的 Change。 */

@@ -5,6 +5,7 @@
  * 该模块是全部仓储的唯一入口，负责打开连接、设置 PRAGMA 与建表。
  */
 import { DatabaseSync } from "node:sqlite";
+import { backfillLegacyLlmModelLimits } from "./llm-provider-repo.ts";
 
 /**
  * 建表语句：全部 IF NOT EXISTS。
@@ -91,6 +92,7 @@ CREATE TABLE IF NOT EXISTS llm_providers (
   api_key TEXT,
   api TEXT NOT NULL,
   models TEXT NOT NULL,
+  model_limits TEXT NOT NULL DEFAULT '{}',
   default_model TEXT,
   is_default INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
@@ -204,6 +206,9 @@ export function openDatabase(path: string): DatabaseSync {
  * 失败（如磁盘只读）也一起吞掉。
  */
 function migrate(db: DatabaseSync): void {
+  addColumnIfMissing(db, "llm_providers", "model_limits", "TEXT NOT NULL DEFAULT '{}'");
+  // 旧库及回退期间由旧版本写入的模型沿用原先的额度，已配置的值不回填。
+  backfillLegacyLlmModelLimits(db, { contextWindow: 128_000, reviewMaxTokens: 8192 });
   addColumnIfMissing(db, "review_prompts", "repository_standards", "TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(db, "review_prompts", "provider_id", "INTEGER");
   addColumnIfMissing(db, "review_prompts", "model", "TEXT");

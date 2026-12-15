@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { createSilentLogger, type Logger } from "../shared/logger.ts";
-import { estimateTokens, splitChangesIntoBatches } from "../domain/change.ts";
+import { bisectReviewBatch, estimateTokens, renderReviewDiff, splitChangesIntoBatches } from "../domain/change.ts";
+import { fitReviewBudget, IncompleteReviewError, reviewBudget, reviewDiffAllowance } from "../domain/review-budget.ts";
+import { isUsableReviewOutput } from "../domain/review-output.ts";
+import { createRecoveryAllowance, reviewWithAttempts } from "./review-attempts.ts";
 import {
   buildMarker,
   buildPosition,
@@ -13,12 +16,12 @@ import {
 } from "../domain/inline-comment.ts";
 import { fingerprintLine } from "../domain/review-finding.ts";
 import { sealSecret } from "../shared/secret-box.ts";
-import { parseReviewScore, renderUserPrompt, shouldNotifyByScore, stripMarkdownFences, type ReviewRules, type RuleSet } from "../domain/review-rules.ts";
+import { parseReviewScore, renderUserPrompt, shouldNotifyByScore, type ReviewRules, type RuleSet } from "../domain/review-rules.ts";
 import type { ReviewRecord, TokenUsage } from "../domain/review-record.ts";
 import type { LlmProviderRepository, ResolvedLlmTarget } from "../domain/llm-provider.ts";
 import { PROJECT_REVIEW_DENIED_MESSAGE, PROJECT_REVIEW_POLICY_UNAVAILABLE_MESSAGE, type PromptRepository, type ReviewEngine, type StoredPrompt } from "../domain/review-prompt.ts";
-import { decideAutoMerge, type AutoMergePolicy, type Change, type Commit, type DiffRefs, type GitlabClient, type MergeRequestTask, type Reviewer, type ReviewResult, type WecomNotifier } from "../domain/review-task.ts";
-import type { RepositoryProvider, RepositoryWorkspace, RepositoryPreparationEvent, RepositoryToolCallEvent } from "../domain/repository-context.ts";
+import { decideAutoMerge, type AutoMergePolicy, type Change, type Commit, type DiffRefs, type Discussion, type GitlabClient, type MergeRequestTask, type Reviewer, type ReviewResult, type WecomNotifier } from "../domain/review-task.ts";
+import type { RepositoryProvider, RepositoryWorkspace, RepositoryPreparationEvent } from "../domain/repository-context.ts";
 import type { OcrReviewer } from "../domain/ocr-review.ts";
 import { buildOcrReport, renderReviewPath } from "./ocr-review-result.ts";
 
@@ -170,27 +173,25 @@ interface PipelineDeps {
 /** 单批评审/汇总的默认超时毫秒数，与 config 的默认评审超时一致（20 分钟）。 */
 const DEFAULT_TIMEOUT_MS = 1200000;
 
-/** 单批评审的最大尝试次数（含首次）。 */
-const BATCH_MAX_ATTEMPTS = 3;
-
 /** 批次重试的基础间隔毫秒数；第 n 次重试等待 n 倍。 */
 const DEFAULT_RETRY_DELAY_MS = 1000;
 
-/**
- * 判断批次失败是否值得重试。
- *
- * 空文本、超时、网络抖动属于瞬时故障，重试有意义；鉴权失败、参数错误这类
- * 确定性错误重试只会拖慢任务，直接跳过。宁可少重试，也不要让一条坏配置
- * 把每个批次都拖成 3 倍耗时。
- */
-function isRetryableBatchError(error: unknown): boolean {
-  const message = error instanceof Error ? `${error.name} ${error.message}` : String(error);
-  if (/EmptyReviewError|空评审文本|timeout|timed out|超时|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed/i.test(message)) {
-    return true;
+/** 为操作者区分额度不足和正文无效。评审正文不会写入这些错误。 */
+function reviewFailureMessage(error: unknown): string {
+  if (error instanceof IncompleteReviewError) {
+    if (error.reason === "output_truncated") return "评审输出截断，无法继续升额或拆分";
+    if (error.reason === "context_limit") return "模型上下文不足，无法继续拆分";
+    if (error.reason === "invalid_output") return "无效评审，未能生成可用正文";
   }
-  // 明确的鉴权/权限/参数类错误不重试。
-  if (/401|403|Unauthorized|Forbidden|invalid.?api.?key|400 Bad Request/i.test(message)) return false;
-  return true;
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** 工具使用只走当前会话的工具接口，最终文本遵循评审格式。 */
+function reviewOutputInstructions(repositoryTools: boolean): string {
+  const tools = repositoryTools
+    ? "需要仓库上下文时，通过工具接口调用 repo_list、repo_read 或 repo_search。"
+    : "本次会话没有可用工具，请使用已提供的材料完成评审。";
+  return `\n\n${tools} 最终答复只包含评审正文和格式要求中的结构化数据，不输出内部推理、工具调用标记或工具参数。`;
 }
 
 /**
@@ -299,7 +300,7 @@ interface InlinePublishOutcome {
    * 落库后才能在统计里如实计入「不可追踪」，而不是凭空消失。
    */
   findings: Omit<PendingFinding, "recordId">[];
-  /** 本轮诊断计数：解释「为什么行内评论是 0」，只用于日志，不参与业务判断。 */
+  /** 发布诊断计数。Pi 的 invalidOutput 也会阻止汇总回写。 */
   stats: InlineCommentStats;
 }
 
@@ -326,6 +327,8 @@ export interface InlineCommentStats {
   publishFailed: number;
   /** 已解析但文件不在本次变更范围内而降级的条数。 */
   missingChange: number;
+  /** Pi 行评渲染后未通过正文校验，既不发布也不并入汇总。 */
+  invalidOutput: number;
 }
 
 /**
@@ -418,6 +421,8 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
     userPromptHasDiffsPlaceholder: boolean;
     expectedBatchCount: number;
     skippedBatchCount: number;
+    /** 任一批次或汇总使用了降级结果时只提供人工评审。 */
+    usedThinkingFallback: boolean;
     versionSnapshotLocked: boolean;
     reviewedTargetBranch?: string;
     reviewedDefaultBranch?: string;
@@ -426,6 +431,10 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
     safetyComment: string;
   }): Promise<void> {
     if (!input.policySnapshot?.enabled) return;
+    if (input.usedThinkingFallback) {
+      logger.info("评审使用推理降级，跳过自动合并", { 项目ID: input.task.projectId, MR编号: input.task.iid });
+      return;
+    }
 
     // SDK 可以在目标模型解析失败时退回默认模型；普通评审允许该兼容路径，但自动合并
     // 必须有可核对的期望值，并证明每个批次与汇总的厂商、模型、端点和协议全部一致。
@@ -588,7 +597,7 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
       /**
        * 本次任务累计的 token 用量。
        *
-       * 按「加成功一次」累计而不是覆盖：批次与汇总各自是独立模型请求，都要计费。
+       * 累计批次、重试与汇总的完整会话用量，截断的响应也可能计费。
        * `tokenUsageRecorded` 记录是否真的拿到过 usage——只要有一次请求没返回
        * usage，累计值就是**不完整的**，此时不能写成完整用量，否则统计会把
        * 缺失部分当成零消耗、低估成本。因此缺失时整单记 null。
@@ -947,125 +956,77 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
           });
         }
 
-        const batches = splitChangesIntoBatches(changes, batchMaxTokens, estimateTokens(ruleSet.userPrompt) + estimateTokens(commitsText));
-        logger.info("分批完成", { 项目ID: task.projectId, MR编号: task.iid, 批次数: batches.length });
+        const budget = llmTarget ? reviewBudget(llmTarget, reviewer.getModelCapabilities?.({
+          provider: llmTarget.provider.name, model: llmTarget.model, api: llmTarget.provider.api, baseUrl: llmTarget.provider.baseUrl,
+        })) : undefined;
+        const reserveExtra = createRecoveryAllowance();
+        const execution = {
+          reviewer, logger, retryDelayMs, timeoutMs, reserveExtra, projectId: task.projectId, iid: task.iid,
+          provider: llmTarget?.provider.name, model: llmTarget?.model, onAttemptFailed: accumulateUsage,
+        };
+        const systemPrompt = effectiveSystemPrompt + INLINE_COMMENT_CONTRACT + reviewOutputInstructions(!!repositoryWorkspace);
+        // 自定义模板不一定含 head_sha，占位符渲染后再附上结构化评审所需的提交身份。
+        const headHint = refs ? `\n\n---\n本次评审的 head_sha（供输出格式要求中的 reviewed_head_sha 原样回显）：${refs.headSha}` : "";
+        const renderBatchInput = (diffsText: string) => renderUserPrompt(ruleSet.userPrompt, { diffsText, commitsText, headSha: refs?.headSha }) + headHint;
+        const overhead = estimateTokens(ruleSet.userPrompt) + estimateTokens(commitsText);
+        const diffCopies = ruleSet.userPrompt.split("{diffs_text}").length - 1;
+        const allowance = reviewDiffAllowance(budget, systemPrompt, renderBatchInput(""), diffCopies);
+        const batches = splitChangesIntoBatches(changes, batchMaxTokens, overhead, allowance);
+        const wholeChanges = new Set(changes);
+        logger.info("分批完成", { 项目ID: task.projectId, MR编号: task.iid, 批次数: batches.length,
+          初始预算: budget?.initialTokens, 允许上限: budget?.ceiling, 模型输出上限: budget?.maxOutputTokens, 自动调整: budget?.autoAdjust });
 
         const batchResults: string[] = [];
         const batchEvaluators: EvaluatorIdentity[] = [];
-        /** 重试耗尽后被跳过的批次及其原因，用于记录与日志。 */
-        const skippedBatches: { batch: number; total: number; error: string }[] = [];
-        for (const [index, batch] of batches.entries()) {
-          const diffsText = batch.map((change) => `diff --git a/${change.oldPath} b/${change.newPath}\n${change.diff}`).join("\n\n");
-          // 仓库规则的 user_prompt 是用户消息全文模板：渲染占位符后作为本轮用户消息。
-          // 末尾再补一段 head_sha 上下文：不是每条仓库 prompt 都写了 {head_sha} 占位符，
-          // 而没有这个值模型无法回显 reviewed_head_sha，定位块会整体校验失败。
-          // 放在末尾而不是开头：head_sha 是辅助信息，不该挤占 diff 正文的位置。
-          const userMessage = renderUserPrompt(ruleSet.userPrompt, { diffsText, commitsText, headSha: refs?.headSha }) +
-            (refs
-              ? `\n\n---\n本次评审的 head_sha（供输出格式要求中的 reviewed_head_sha 原样回显）：${refs.headSha}`
-              : "");
+        let usedThinkingFallback = false;
+        const skippedBatches: { batch: number; error: string; incomplete: boolean }[] = [];
+        // 每个原批只二分一次，子批可升额但不能递归拆分。最多 3 + 2 × 3 次尝试。
+        const children = new Set<Change[]>();
+        for (let index = 0; index < batches.length; index++) {
+          const batch = batches[index];
+          const userMessage = renderBatchInput(batch.map(renderReviewDiff).join("\n\n"));
           const batchStartedAt = Date.now();
-          let attempt = 0;
-          let lastError: unknown;
-          let succeeded = false;
-          while (attempt < BATCH_MAX_ATTEMPTS && !succeeded) {
-            attempt += 1;
-            // 每次模型尝试单独统计，闭包固定任务/批次/尝试，避免并发 MR 或重试串账。
-            const repositoryFields = { 项目ID: task.projectId, MR编号: task.iid, 提交SHA: repositoryWorkspace?.access.headSha,
-              批次: `${index + 1}/${batches.length}`, 尝试次数: attempt };
-            const toolCalls = { repo_list: 0, repo_read: 0, repo_search: 0 };
-            let successes = 0;
-            let failures = 0;
-            let outputCharacters = 0;
-            let truncations = 0;
-            const onRepositoryToolCall = repositoryWorkspace ? (event: RepositoryToolCallEvent): void => {
-              toolCalls[event.tool] += 1;
-              if (event.outcome === "success") successes += 1;
-              else failures += 1;
-              outputCharacters += event.outputCharacters;
-              if (event.truncated) truncations += 1;
-              logger.debug("仓库工具调用完成", { ...repositoryFields, 工具: event.tool, 结果: event.outcome,
-                耗时毫秒: event.durationMs, 返回字符数: event.outputCharacters, 已截断: event.truncated });
-            } : undefined;
-            try {
-              let result: ReviewResult;
-              try {
-                result = await reviewer.review({
-                  // 统一追加结构化契约：行内评论依赖它，不能寄望每条 prompt 都写。
-                  systemPrompt: effectiveSystemPrompt + INLINE_COMMENT_CONTRACT,
-                  repositoryContext: repositoryWorkspace?.access,
-                  onRepositoryToolCall,
-                  diagnosticContext: { projectId: task.projectId, iid: task.iid, batch: repositoryFields.批次, attempt },
-                  code: userMessage,
-                  context: undefined,
-                  signal: AbortSignal.timeout(timeoutMs),
-                  provider: llmTarget?.provider.name,
-                  model: llmTarget?.model,
-                });
-              } finally {
-                // 包含失败和零调用的尝试；准备了仓库不等于模型实际使用过仓库工具。
-                if (repositoryWorkspace) logger.info("仓库工具调用统计", { ...repositoryFields,
-                  总调用次数: successes + failures, 成功次数: successes, 失败次数: failures, ...toolCalls,
-                  返回字符数: outputCharacters, 截断次数: truncations });
-              }
-              batchResults.push(result.text);
-              // 计入本次评审成本：重试失败的那次请求同样已被 provider 计费，
-              // 但这里只累计成功返回的结果——失败尝试的 usage 由 reviewer 抛出，
-              // 无法带回；缺失会被 tokenUsageMissing 标记，整单记 null 而不是低估。
-              accumulateUsage(result.usage);
-              batchEvaluators.push({
-                provider: result.provider,
-                model: result.model,
-                baseUrl: result.baseUrl,
-                api: result.api,
-              });
-              succeeded = true;
-              logger.info("单批评审完成", {
-                项目ID: task.projectId,
-                MR编号: task.iid,
-                批次: `${index + 1}/${batches.length}`,
-                实际厂商: result.provider ?? "unknown",
-                实际模型: result.model,
-                实际API地址指纹: result.baseUrl
-                  ? createHash("sha256").update(result.baseUrl, "utf8").digest("hex")
-                  : "unknown",
-                实际协议: result.api ?? "unknown",
-                评审字数: result.text.length,
-                尝试次数: attempt,
-                耗时毫秒: Date.now() - batchStartedAt,
-              });
-            } catch (error) {
-              lastError = error;
-              // 抛出错误的那次请求同样可能已被 provider 计费（例如响应中途断开），
-              // 但错误对象带不回 usage。因此本次评审的用量无法被证明完整，
-              // 标记缺失让记录写 null，而不是把「未知部分」当成零消耗少报成本。
-              accumulateUsage(undefined);
-              const message = error instanceof Error ? error.message : String(error);
-              // 瞬时故障重试；确定性错误（鉴权/参数）重试无意义，直接放弃该批。
-              const retryable = isRetryableBatchError(error);
-              const willRetry = retryable && attempt < BATCH_MAX_ATTEMPTS;
-              if (willRetry) {
-                logger.warn("单批评审失败，准备重试", {
-                  项目ID: task.projectId,
-                  MR编号: task.iid,
-                  批次: `${index + 1}/${batches.length}`,
-                  尝试: `${attempt}/${BATCH_MAX_ATTEMPTS}`,
-                  错误: message,
-                });
-                await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
-              }
-            }
+          const fields = { 项目ID: task.projectId, MR编号: task.iid, 批次: `${index + 1}/${batches.length}` };
+          const fitted = fitReviewBudget(budget, systemPrompt, userMessage);
+          // 初次切片器按行/字符产生的片段可能缺少块头。只重新划分有完整原始变更的批次。
+          const canSplit = budget?.autoAdjust && !children.has(batch) && ruleSet.userPrompt.includes("{diffs_text}") &&
+            batch.every((item) => wholeChanges.has(item));
+          const split = (reason: string, cost: number): boolean => {
+            const parts = canSplit ? bisectReviewBatch(batch) : undefined;
+            if (!parts || !reserveExtra(cost)) return false;
+            logger.warn("评审额度不足，拆分当前批次", { ...fields, 原因: reason, 子批数: parts.length, 下次预算上限: budget?.initialTokens });
+            parts.forEach((part) => children.add(part));
+            batches.splice(index, 1, ...parts);
+            return true;
+          };
+          // 首次请求还未发出时，左子批沿用原批名额，只为右子批预留一次。
+          if (fitted && fitted.maxTokens < fitted.initialTokens && split("input_size", 1)) {
+            index--;
+            continue;
           }
-          if (!succeeded) {
-            const message = lastError instanceof Error ? lastError.message : String(lastError);
-            skippedBatches.push({ batch: index + 1, total: batches.length, error: message });
-            logger.error("单批评审重试耗尽，跳过该批继续其余批次", {
-              项目ID: task.projectId,
-              MR编号: task.iid,
-              批次: `${index + 1}/${batches.length}`,
-              尝试次数: attempt,
-              错误: message,
+          try {
+            const result = await reviewWithAttempts({ ...execution, budget: fitted }, {
+              systemPrompt, code: userMessage, batch: fields.批次, repositoryContext: repositoryWorkspace?.access,
             });
+            batchResults.push(result.text);
+            usedThinkingFallback ||= result.thinkingFallback;
+            accumulateUsage(result.usage);
+            batchEvaluators.push({ provider: result.provider, model: result.model, baseUrl: result.baseUrl, api: result.api });
+            logger.info("单批评审完成", {
+              ...fields, 实际厂商: result.provider ?? "unknown", 实际模型: result.model,
+              实际API地址指纹: result.baseUrl ? createHash("sha256").update(result.baseUrl, "utf8").digest("hex") : "unknown",
+              实际协议: result.api ?? "unknown", 评审字数: result.text.length, 尝试次数: result.attempts,
+              推理降级: result.thinkingFallback, 耗时毫秒: Date.now() - batchStartedAt,
+            });
+          } catch (error) {
+            const reason = error instanceof IncompleteReviewError ? error.reason : undefined;
+            if ((reason === "output_truncated" || reason === "context_limit") && split(reason, 2)) {
+              index--; // 父批没有加入结果，在同一位置处理左子批。
+              continue;
+            }
+            const message = reviewFailureMessage(error);
+            skippedBatches.push({ batch: index + 1, error: message, incomplete: !!reason });
+            logger.error("单批评审重试耗尽，跳过该批继续其余批次", { ...fields, 错误: message });
           }
         }
 
@@ -1091,17 +1052,14 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
         let finalComment: string;
         let summaryEvaluator: EvaluatorIdentity | undefined;
         try {
-          const summary = await reviewer.review({
-            // 汇总没有仓库工具，只合并已获得的证据，不能要求调用不存在的工具。
-            systemPrompt: ruleSet.systemPrompt + standardsSuffix + SUMMARY_SUFFIX,
-            diagnosticContext: { projectId: task.projectId, iid: task.iid },
+          // 汇总只合并已完成的评审，允许有限升额，不能拆散证据或调用仓库工具。
+          const input = {
+            systemPrompt: ruleSet.systemPrompt + standardsSuffix + SUMMARY_SUFFIX + reviewOutputInstructions(false),
             code: batchResults.join("\n\n---\n\n"),
-            context: undefined,
-            signal: AbortSignal.timeout(timeoutMs),
-            provider: llmTarget?.provider.name,
-            model: llmTarget?.model,
-          });
-          finalComment = stripMarkdownFences(summary.text.trim());
+          };
+          const summary = await reviewWithAttempts({ ...execution, budget: fitReviewBudget(budget, input.systemPrompt, input.code) }, input);
+          finalComment = summary.text;
+          usedThinkingFallback ||= summary.thinkingFallback;
           accumulateUsage(summary.usage);
           summaryEvaluator = {
             provider: summary.provider,
@@ -1119,12 +1077,11 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
               : "unknown",
             实际协议: summary.api ?? "unknown",
             最终字数: finalComment.length,
+            推理降级: summary.thinkingFallback,
             耗时毫秒: Date.now() - summaryStartedAt,
           });
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          // 汇总请求可能已被计费但拿不到 usage，本次用量无法证明完整。
-          accumulateUsage(undefined);
+          const message = reviewFailureMessage(error);
           logger.error("汇总失败，任务结束", { 项目ID: task.projectId, MR编号: task.iid, 错误: message });
           writeRecord({ result: "failed", errorMessage: message, changeCount: changes.length, batchCount: batches.length });
           return;
@@ -1136,6 +1093,7 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
           changes,
           refs,
           batchResults,
+          managedBudget: budget !== undefined,
           logger,
         });
         if (inline.fallback.length > 0) {
@@ -1154,6 +1112,7 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
           发布失败条数: inline.stats.publishFailed,
           文件不在变更条数: inline.stats.missingChange,
           head不一致条数: inline.stats.headMismatch,
+          无效行评条数: inline.stats.invalidOutput,
         });
         // 安全门必须保留去重前正文：正文去重按 finding body 子串删行，可能连同同文案的
         // P0/P1 标题一起删除；实际回写仍使用去重后的 finalComment。
@@ -1167,6 +1126,9 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
 
         let commentUrl: string | null = null;
         try {
+          if (inline.stats.invalidOutput > 0 || !isUsableReviewOutput(finalComment)) {
+            throw new IncompleteReviewError("待发布正文校验失败", "invalid_output");
+          }
           // 追加降级项、剔除已发行内项后才是实际正文；只记录元数据，不把私有代码写入普通日志。
           logger.info("准备回写汇总评论", {
             项目ID: task.projectId, MR编号: task.iid, 评论字数: finalComment.length,
@@ -1176,7 +1138,7 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
           await client.postMergeRequestNote(task.projectId, task.iid, finalComment, task.gitlabUrl, task.gitlabToken);
           commentUrl = `MR !${task.iid}`;
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
+          const message = reviewFailureMessage(error);
           logger.error("回写评论失败，任务结束", { 项目ID: task.projectId, MR编号: task.iid, 错误: message });
           const failedRecordId = writeRecord({ result: "failed", errorMessage: message, changeCount: changes.length, batchCount: batches.length });
           // 行内评论已经发生外部副作用，汇总失败也必须保存其建议证据；否则 GitLab 上
@@ -1233,7 +1195,8 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
 
         const finalScore = parseReviewScore(finalComment);
         // 有批次被跳过时结果不完整：日志与记录都要留痕，不能让人以为评审覆盖了全部变更。
-        const skippedSummary = skippedBatches.map((item) => `批次 ${item.batch}/${item.total}`).join("、");
+        const skippedSummary = skippedBatches.map((item) =>
+          `批次 ${item.batch}/${batches.length}${item.incomplete ? `（${item.error}）` : ""}`).join("、");
         logger.info("管线完成", {
           项目ID: task.projectId,
           MR编号: task.iid,
@@ -1276,6 +1239,7 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
           userPromptHasDiffsPlaceholder: ruleSet.userPrompt.includes("{diffs_text}"),
           expectedBatchCount: batches.length,
           skippedBatchCount: skippedBatches.length,
+          usedThinkingFallback,
           versionSnapshotLocked: autoMergeVersionSnapshotLocked,
           reviewedTargetBranch,
           reviewedDefaultBranch,
@@ -1410,7 +1374,9 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
   /**
    * 发布行内评论，返回成功集合与需并入汇总的文本。
    *
-   * 降级链（不丢弃任何内容）：
+   * 以下发布与降级规则适用于通过正文校验的评审。Pi 行评提取后若只剩无效正文，
+   * 拦截该条并标记汇总回写失败，已发布的有效行评照常保留记录。
+   *
    * 1. 取不到 diff version SHA → 全部 finding 并入汇总；
    * 2. `reviewed_head_sha` 与当前 head 不一致（评审期间有新提交）→ 全部并入汇总；
    * 3. 分批输出无法按 JSON schema 解析 → 该批 findings 整体并入汇总；
@@ -1425,7 +1391,7 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
     /** 已取到的 diff version；缺省表示取版本失败，全部降级。 */
     refs?: DiffRefs;
     logger: Logger;
-  } & ({ batchResults: string[] } | { parsedReview: ParsedReview })): Promise<InlinePublishOutcome> {
+  } & ({ batchResults: string[]; managedBudget: boolean } | { parsedReview: ParsedReview })): Promise<InlinePublishOutcome> {
     const published = new Set<string>();
     const publishedBodies = new Set<string>();
     const fallback: string[] = [];
@@ -1439,6 +1405,7 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
       headMismatch: 0,
       publishFailed: 0,
       missingChange: 0,
+      invalidOutput: 0,
     };
     const { task, changes } = input;
 
@@ -1500,10 +1467,11 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
     const changeByPath = new Map(changes.map((change) => [change.newPath, change] as const));
     for (const change of changes) changeByPath.set(change.oldPath, change);
 
-    let existing = new Set<string>();
+    const useAnchoredMarkers = "batchResults" in input && input.managedBudget;
+    let existing: Discussion["notes"] = [];
     try {
       const discussions = await client.getDiscussions(task.projectId, task.iid, task.gitlabUrl, task.gitlabToken);
-      existing = new Set(discussions.flatMap((discussion) => discussion.notes.map((note) => note.body)));
+      existing = discussions.flatMap((discussion) => discussion.notes);
     } catch (error) {
       // 拉取失败时按「没有历史评论」继续：宁可重复发也不因网络问题整批放弃，
       // 重复由 marker 在下次评审时自然收敛。
@@ -1529,22 +1497,33 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
       }
 
       for (const finding of review.findings) {
-        // marker 键带上批次号：parseReviewJson 只在单批内拒绝重复 id，跨批可能
-        // 出现同名 finding。不带批次号会让后一批的同名 finding 命中前一批的
-        // marker 而被误判为「已发布」。
-        const markerId = `${batchIndex}:${finding.id}`;
+        const legacyId = `${batchIndex}:${finding.id}`;
         const change = changeByPath.get(finding.path);
+        const pathSide = finding.lineKey === "new_line" ? "new_path" : "old_path";
+        const anchorPath = (finding.lineKey === "new_line" ? change?.newPath : change?.oldPath) ?? finding.path;
+        // 受管批次可能重新装箱或拆分。把幂等键绑定到实际位置和建议 ID，避免批次顺序碰撞。
+        const markerId = useAnchoredMarkers
+          ? `line-${createHash("sha256").update(JSON.stringify([anchorPath, finding.lineKey, finding.line])).digest("hex")}:${finding.id}`
+          : legacyId;
+        const marker = buildMarker(refs.headSha, markerId);
+        const label = finding.category ? `${finding.severity} · ${finding.category}` : finding.severity;
+        const discussionBody = isOcr ? `**${label}**\n\n${finding.body}` : finding.body;
+        stats.parsed += 1;
+        // Markdown 反推会截取局部正文。追加幂等 marker 前校验，避免它遮住只含工具协议的正文。
+        if (!isOcr && !isUsableReviewOutput(discussionBody)) {
+          stats.invalidOutput += 1;
+          continue;
+        }
         const sets = change ? lineSets.get(finding.path) : undefined;
         if (!change || !sets) {
           fallback.push(renderFallbackFinding(finding));
-          stats.parsed += 1;
           stats.missingChange += 1;
           // 文件不在本次变更内同样没有行锚点：记录一条空指纹建议，
           // 让统计能区分「不可追踪」与「还没追踪」。
           findings.push({
             projectId: task.projectId,
             mrIid: task.iid,
-            marker: buildMarker(refs.headSha, markerId),
+            marker,
             findingId: finding.id,
             severity: finding.severity,
             path: finding.path,
@@ -1570,7 +1549,7 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
         const baseFinding = {
           projectId: task.projectId,
           mrIid: task.iid,
-          marker: buildMarker(refs.headSha, markerId),
+          marker,
           findingId: finding.id,
           severity: finding.severity,
           path: finding.path,
@@ -1588,7 +1567,6 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
           gitlabTokenSealed: sealToken(task.gitlabToken),
         };
 
-        stats.parsed += 1;
         if (!allowed.has(finding.line)) {
           logger.warn("finding 行号不是 diff 变更行，降级进汇总", {
             项目ID: task.projectId,
@@ -1603,8 +1581,13 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
           continue;
         }
 
-        const marker = baseFinding.marker;
-        if ([...existing].some((body) => body.includes(marker))) {
+        if (existing.some(({ body, position }) => {
+          if (body.includes(marker)) return true;
+          // 兼容升级前的批次序号键。只有同一 head、位置和建议 ID 才算旧行评。
+          if (!useAnchoredMarkers || position?.[pathSide] !== anchorPath || position?.[finding.lineKey] !== finding.line) return false;
+          const legacy = /<!-- marker:([^:\s]+):\d+:([\w.-]+) -->\s*$/.exec(body);
+          return legacy?.[1] === refs.headSha && legacy[2] === finding.id;
+        })) {
           // 已发布过（webhook 重复触发）：计入 published，使汇总评论不重复该条，
           // 但不重新发布。建议明细同样跳过：重复触发不是新建议，重复落库会让
           // 同一版本的建议被计两次。
@@ -1615,8 +1598,6 @@ export function createReviewPipeline(deps: PipelineDeps): ReviewPipeline {
         }
 
         try {
-          const label = finding.category ? `${finding.severity} · ${finding.category}` : finding.severity;
-          const discussionBody = isOcr ? `**${label}**\n\n${finding.body}` : finding.body;
           const created = await client.postDiscussion(
             task.projectId,
             task.iid,

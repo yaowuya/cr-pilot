@@ -505,14 +505,19 @@ paths["/api/providers"] = {
     tags: ["AI 厂商"],
     summary: "新增厂商",
     description:
-      "仅管理员可执行。保存后自动重建 `pi-agent/models.json`（合并写入，保留手写的其他厂商）并导出密钥到进程环境变量，下一次评审即生效。",
+      "仅管理员可执行。`model_limits` 须为 `models` 中的每个模型提供上下文窗口与 Pi 单轮输出预算。保存后重建 `pi-agent/models.json`，下一次评审使用新配置。",
     operationId: "createProvider",
     security: [{ [BEARER]: [] }],
     requestBody: {
       required: true,
       content: {
         "application/json": {
-          schema: { $ref: "#/components/schemas/LlmProviderInput" },
+          schema: {
+            allOf: [
+              { $ref: "#/components/schemas/LlmProviderInput" },
+              { type: "object", required: ["model_limits"] },
+            ],
+          },
           example: {
             name: "deepseek",
             label: "DeepSeek",
@@ -521,6 +526,10 @@ paths["/api/providers"] = {
             api_key: "sk-xxxxxxxx",
             api: "openai-completions",
             models: ["deepseek-chat", "deepseek-reasoner"],
+            model_limits: {
+              "deepseek-chat": { contextWindow: 128_000, reviewMaxTokens: 4096, maxOutputTokens: 8192, autoAdjust: true, autoMaxTokens: 8192 },
+              "deepseek-reasoner": { contextWindow: 128_000, reviewMaxTokens: 16_384, autoAdjust: false },
+            },
             default_model: "deepseek-chat",
             is_default: true,
           },
@@ -577,7 +586,7 @@ paths["/api/providers/{id}"] = {
     tags: ["AI 厂商"],
     summary: "更新厂商",
     description:
-      "仅管理员可执行。密钥三态：不传 / 空串 / 提交掩码形式，都表示「不修改原密钥」；只有提交新明文才覆盖。避免页面把掩码当新密钥写回。",
+      "仅管理员可执行。密钥省略、留空或传掩码时保留原值。省略 `model_limits` 时保留现有模型的额度。新增模型或显式提交 `model_limits` 时，必须提供当前 `models` 清单中全部模型的额度。",
     operationId: "updateProvider",
     security: [{ [BEARER]: [] }],
     parameters: [{ name: "id", in: "path", required: true, schema: { type: "integer", minimum: 1 } }],
@@ -1480,9 +1489,25 @@ const schemas: Record<string, JsonObject> = {
     },
   },
 
+  LlmModelLimitsById: {
+    type: "object",
+    description: "以模型 ID 为键，值均以 token 为单位。单轮预算不得超过上下文窗口或已知的模型输出上限，Responses 协议下至少为 16。",
+    additionalProperties: {
+      type: "object",
+      required: ["contextWindow", "reviewMaxTokens"],
+      properties: {
+        contextWindow: { type: "integer", minimum: 1, description: "模型输入与输出的总容量" },
+        reviewMaxTokens: { type: "integer", minimum: 1, description: "Pi 每批评审或汇总的首轮输出预算" },
+        maxOutputTokens: { type: "integer", minimum: 1, description: "可选的模型输出能力上限，与匹配的 SDK 目录取较小值。未知能力时不自动升额。" },
+        autoAdjust: { type: "boolean", default: true, description: "输出截断时自动升额，无法升额时可拆分变更批次。关闭后使用固定额度。" },
+        autoMaxTokens: { type: "integer", minimum: 1, description: "可选的单轮重试上限，不得低于初始预算或超过上下文和已填模型上限。" },
+      },
+    },
+  },
+
   LlmProviderSummary: {
     type: "object",
-    required: ["id", "name", "label", "kind", "baseUrl", "hasApiKey", "api", "models", "isDefault", "updatedAt"],
+    required: ["id", "name", "label", "kind", "baseUrl", "hasApiKey", "api", "models", "modelLimits", "isDefault", "updatedAt"],
     properties: {
       id: { type: "integer", example: 1 },
       name: { type: "string", description: "models.json 里的 provider key", example: "deepseek" },
@@ -1497,6 +1522,7 @@ const schemas: Record<string, JsonObject> = {
         example: "openai-completions",
       },
       models: { type: "array", items: { type: "string" }, example: ["deepseek-chat", "deepseek-reasoner"] },
+      modelLimits: { $ref: "#/components/schemas/LlmModelLimitsById" },
       defaultModel: { type: "string", example: "deepseek-chat" },
       isDefault: { type: "boolean", description: "是否全局默认厂商（全局至多一个）", example: true },
       updatedAt: { type: "integer", example: 1792226620931 },
@@ -1532,6 +1558,7 @@ const schemas: Record<string, JsonObject> = {
         example: "openai-completions",
       },
       models: { type: "array", minItems: 1, items: { type: "string" }, example: ["deepseek-chat"] },
+      model_limits: { $ref: "#/components/schemas/LlmModelLimitsById" },
       default_model: { type: "string", description: "必须在 models 清单内；不传则用第一个" },
       is_default: { type: "boolean", description: "设为全局默认厂商，会清除其他厂商的默认标记" },
     },

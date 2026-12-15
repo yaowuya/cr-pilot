@@ -20,6 +20,7 @@ test("OCR 自检把包含实际除零缺陷的两个 Git 提交交给同一评�
       id: 1, name: "configured", label: "Configured", kind: "custom", isDefault: true,
       baseUrl: "https://configured.example.test/v1", api: "openai-completions", apiKey: providerKey,
       models: ["configured-model"], defaultModel: "configured-model", createdAt: 0, updatedAt: 0,
+      modelLimits: { "configured-model": { contextWindow: 32_000, reviewMaxTokens: 4096 } },
     },
   } }, {
     env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, OCR_LLM_TOKEN: fallbackToken, OTHER_SECRET: "outside-fixture" },

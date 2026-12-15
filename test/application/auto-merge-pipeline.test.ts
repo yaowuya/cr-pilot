@@ -5,6 +5,7 @@ import type { LlmProvider, LlmProviderRepository } from "../../src/domain/llm-pr
 import type { ReviewRecord } from "../../src/domain/review-record.ts";
 import type { AutoMergePolicy, Change, GitlabClient, Reviewer } from "../../src/domain/review-task.ts";
 import { createSilentLogger } from "../../src/shared/logger.ts";
+import { IncompleteReviewError } from "../../src/domain/review-budget.ts";
 
 const HEAD = "a".repeat(40);
 const REFS = { baseSha: "b".repeat(40), startSha: "c".repeat(40), headSha: HEAD };
@@ -24,6 +25,7 @@ const evaluatorProvider: LlmProvider = {
   baseUrl: "https://fixture.example/v1",
   api: "openai-responses",
   models: ["m"],
+  modelLimits: { m: { contextWindow: 32_000, reviewMaxTokens: 4096 } },
   defaultModel: "m",
   isDefault: true,
   createdAt: 1,
@@ -68,6 +70,8 @@ function harness(options: {
   summaryText?: string;
   changes?: Change[];
   failBatchMarker?: string;
+  truncateBatchMarker?: string;
+  exhaustReasoning?: "batch" | "summary";
   batchMaxTokens?: number;
   snapshotError?: Error;
   omitSnapshot?: boolean;
@@ -137,11 +141,19 @@ function harness(options: {
   if (options.omitSnapshot) delete client.getRepositoryReviewSnapshot;
   if (options.omitDefaultBranch) delete client.getProjectDefaultBranch;
   const reviewer: Reviewer = {
-    review: async ({ systemPrompt, code }) => {
+    getModelCapabilities: () => ({ contextWindow: 32_000, maxOutputTokens: 16_384 }),
+    review: async ({ systemPrompt, code, thinkingFallback, budget }) => {
       reviewCalls += 1;
       systemPrompts.push(systemPrompt);
       const summary = systemPrompt.includes("你之前分批评审了同一变更的各部分");
+      if (options.exhaustReasoning === (summary ? "summary" : "batch")) {
+        if (!thinkingFallback) throw new IncompleteReviewError("截断", "output_truncated", budget?.maxTokens, undefined, true);
+        events.push("thinking-fallback");
+      }
       if (!summary && options.failBatchMarker && code.includes(options.failBatchMarker)) throw new Error("synthetic batch failure");
+      if (!summary && options.truncateBatchMarker && code.includes(options.truncateBatchMarker)) {
+        throw new IncompleteReviewError("评审输出截断", "output_truncated");
+      }
       return {
         text: summary ? (options.summaryText ?? "总分：95 分\n\n可以合入。") : (options.batchText ?? structured),
         provider: "fixture-provider",
@@ -313,6 +325,32 @@ test("行内评论发布失败即使建议级别低也固定阻断", async () =>
   await run.pipeline.run(task);
   assert.equal(run.events.some((event) => event.startsWith("merge:")), false);
   assert.equal(run.records[0]?.result, "success");
+});
+
+test("批次或汇总使用推理降级时，正常发布高分评审但禁止自动合并", async () => {
+  for (const phase of ["batch", "summary"] as const) {
+    const run = harness({ exhaustReasoning: phase });
+    await run.pipeline.run(task);
+    assert.equal(run.events.filter((item) => item === "thinking-fallback").length, 1, phase);
+    assert.equal(run.records[0].result, "success");
+    assert.equal(run.records[0].score, 95);
+    assert.equal(run.events.filter((event) => event === "comment").length, 1);
+    assert.equal(run.events.some((event) => event.startsWith("merge:")), false);
+  }
+});
+
+test("动态拆分后一个子批仍截断，其他高分证据不能触发自动合并", async () => {
+  const run = harness({
+    changes: [
+      { oldPath: "a.ts", newPath: "a.ts", diff: "@@ -0,0 +1 @@\n+ok()" },
+      { oldPath: "b.ts", newPath: "b.ts", diff: "@@ -0,0 +1 @@\n+CUT()" },
+    ],
+    truncateBatchMarker: "CUT()",
+  });
+  await run.pipeline.run(task);
+  assert.equal(run.records[0].batchCount, 2);
+  assert.match(run.records[0].errorMessage!, /截断/);
+  assert.equal(run.events.some((event) => event.startsWith("merge:")), false);
 });
 
 test("任一批次重试耗尽被跳过时，即使其余批次成功也不自动合并", async () => {
