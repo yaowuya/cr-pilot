@@ -8,6 +8,7 @@ import type { LlmProvider } from "../../../src/domain/llm-provider.ts";
 
 /** 构造一个完整厂商对象（只关心 models.json 相关字段）。 */
 function provider(overrides: Partial<LlmProvider> = {}): LlmProvider {
+  const models = overrides.models ?? ["deepseek-chat"];
   return {
     id: 1,
     name: "deepseek",
@@ -16,7 +17,8 @@ function provider(overrides: Partial<LlmProvider> = {}): LlmProvider {
     baseUrl: "https://api.deepseek.com/v1",
     apiKey: "sk-secret",
     api: "openai-completions",
-    models: ["deepseek-chat"],
+    models,
+    modelLimits: Object.fromEntries(models.map((id) => [id, { contextWindow: 32_000, reviewMaxTokens: 4096 }])),
     defaultModel: "deepseek-chat",
     isDefault: true,
     createdAt: 0,

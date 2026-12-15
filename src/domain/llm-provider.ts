@@ -14,6 +14,76 @@
 /** 厂商协议类型：决定 SDK 用哪种 API 适配器发起请求。 */
 export type LlmApiKind = "openai-responses" | "openai-completions" | "anthropic-messages";
 
+/** 厂商下单个模型的上下文能力与评审单轮预算，均以 token 计。 */
+export interface LlmModelLimits {
+  contextWindow: number;
+  reviewMaxTokens: number;
+  /** 管理员确认的模型输出能力，校验初始预算并约束自动升额。 */
+  maxOutputTokens?: number;
+  /** 默认开启。关闭时沿用固定预算，不为截断而升额或拆批。 */
+  autoAdjust?: boolean;
+  /** 管理员允许单轮重试使用的最高额度，还受模型能力和剩余上下文约束。 */
+  autoMaxTokens?: number;
+}
+
+/** 在同一厂商内按模型 ID 索引；不同厂商的同名模型互不影响。 */
+export type LlmModelLimitsById = Record<string, LlmModelLimits>;
+
+/** 模型额度缺失或不符合约束；HTTP 写配置时返回可纠正的参数错误。 */
+export class LlmModelLimitsError extends Error {
+  override readonly name = "LlmModelLimitsError";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isTokenCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/** 校验完整模型清单的额度；旧客户端省略新字段时只保留仍在清单内的历史配置。 */
+export function resolveLlmModelLimits(
+  models: readonly string[], raw: unknown, api: LlmApiKind, saved?: LlmModelLimitsById,
+): LlmModelLimitsById {
+  const limits = raw === undefined ? saved ?? {} : raw;
+  if (!isRecord(limits)) throw new LlmModelLimitsError("模型额度必须按模型 ID 配置");
+  if (raw !== undefined) {
+    const unknownModel = Object.keys(limits).find((id) => !models.includes(id));
+    if (unknownModel !== undefined) throw new LlmModelLimitsError(`额度配置中的模型 ${unknownModel} 不在模型清单中`);
+  }
+  return Object.fromEntries(models.map((model) => {
+    const value = Object.hasOwn(limits, model) ? limits[model] : undefined;
+    if (!isRecord(value)) throw new LlmModelLimitsError(`模型 ${model} 缺少额度配置`);
+    const { contextWindow, reviewMaxTokens, maxOutputTokens, autoAdjust, autoMaxTokens } = value;
+    if (autoAdjust !== undefined && typeof autoAdjust !== "boolean") {
+      throw new LlmModelLimitsError(`模型 ${model} 的自动调整开关必须是布尔值`);
+    }
+    if (!isTokenCount(contextWindow) || !isTokenCount(reviewMaxTokens)) {
+      throw new LlmModelLimitsError(`模型 ${model} 的上下文窗口和评审输出预算必须是正整数`);
+    }
+    if (maxOutputTokens !== undefined && !isTokenCount(maxOutputTokens)) {
+      throw new LlmModelLimitsError(`模型 ${model} 的能力输出上限必须是正整数`);
+    }
+    // Pi 的 Responses 适配器会将请求额度下限抬到 16，拒绝无法如实执行的更小预算。
+    if (api === "openai-responses" && reviewMaxTokens < 16) {
+      throw new LlmModelLimitsError(`模型 ${model} 的 Responses 评审输出预算至少为 16 tokens`);
+    }
+    if (reviewMaxTokens > contextWindow || (maxOutputTokens !== undefined && reviewMaxTokens > maxOutputTokens)) {
+      throw new LlmModelLimitsError(`模型 ${model} 的评审输出预算不能超过上下文窗口或模型输出上限`);
+    }
+    if (autoMaxTokens !== undefined && (!isTokenCount(autoMaxTokens) || autoMaxTokens < reviewMaxTokens ||
+      autoMaxTokens > Math.min(contextWindow, maxOutputTokens ?? Infinity))) {
+      throw new LlmModelLimitsError(`模型 ${model} 的重试上限必须是正整数，且不低于初始预算、不超过上下文窗口或模型输出上限`);
+    }
+    const profile: LlmModelLimits = { contextWindow, reviewMaxTokens };
+    if (maxOutputTokens !== undefined) profile.maxOutputTokens = maxOutputTokens;
+    if (autoAdjust !== undefined) profile.autoAdjust = autoAdjust;
+    if (autoMaxTokens !== undefined) profile.autoMaxTokens = autoMaxTokens;
+    return [model, profile];
+  }));
+}
+
 /** 支持的内置厂商模板：新建时据此预填 baseUrl 与 api。 */
 export interface LlmProviderTemplate {
   /** 稳定标识，落库为 `llm_providers.kind`。 */
@@ -43,6 +113,7 @@ export interface LlmProvider {
   api: LlmApiKind;
   /** 该厂商可用的模型 id 列表。 */
   models: string[];
+  modelLimits: LlmModelLimitsById;
   /** 该厂商的默认模型；为空时取 models[0]。 */
   defaultModel?: string;
   /** 是否为全局默认厂商；全局至多一个。 */
@@ -64,6 +135,7 @@ export interface LlmProviderSummary {
   apiKeyMasked?: string;
   api: LlmApiKind;
   models: string[];
+  modelLimits: LlmModelLimitsById;
   defaultModel?: string;
   isDefault: boolean;
   updatedAt: number;
@@ -85,6 +157,8 @@ export interface LlmProviderInput {
   apiKey?: string;
   api: LlmApiKind;
   models: string[];
+  /** 新建和新增模型时必填；旧客户端更新现有模型时可以省略。 */
+  modelLimits?: unknown;
   defaultModel?: string;
   isDefault: boolean;
 }

@@ -256,6 +256,10 @@ function llmTarget(api: LlmApiKind, baseUrl: string): ResolvedLlmTarget {
     provider: {
       id: 1, name: "saved-gateway", label: "Saved Gateway", kind: "custom", api, baseUrl, apiKey: "saved-key",
       models: ["default-model", "selected-model"], defaultModel: "default-model", isDefault: true, createdAt: 1, updatedAt: 1,
+      modelLimits: {
+        "default-model": { contextWindow: 32_000, reviewMaxTokens: 4096 },
+        "selected-model": { contextWindow: 32_000, reviewMaxTokens: 4096 },
+      },
     },
     model: "selected-model",
   };

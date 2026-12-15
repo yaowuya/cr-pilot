@@ -14,6 +14,7 @@ const AUTH_SALT = "auto-merge-provider-protection-salt";
 const ADMIN = "admin";
 const EDITOR = "editor";
 
+const modelLimits = { "model-a": { contextWindow: 32_000, reviewMaxTokens: 4096, maxOutputTokens: 8192 } };
 const providerBody = {
   name: "gateway",
   label: "Gateway",
@@ -22,6 +23,7 @@ const providerBody = {
   api_key: "secret-key",
   api: "openai-responses",
   models: ["model-a"],
+  model_limits: modelLimits,
   default_model: "model-a",
   is_default: false,
 };
@@ -48,6 +50,7 @@ function buildHarness(): Harness {
     apiKey: "existing-secret",
     api: "openai-responses",
     models: ["model-a"],
+    modelLimits,
     defaultModel: "model-a",
     isDefault: true,
   });
@@ -138,9 +141,10 @@ test("管理员可执行全部厂商写链，留空 API Key 仍保留原密钥",
   const harness = buildHarness();
   try {
     await withServer(harness.app, async (base) => {
+      const updatedLimits = { "model-a": { ...modelLimits["model-a"], reviewMaxTokens: 6144, autoAdjust: true, autoMaxTokens: 7900 } };
       const orderedWrites = [
         writeRequests[0],
-        { ...writeRequests[1], body: { ...(writeRequests[1].body as object), api_key: "" } },
+        { ...writeRequests[1], body: { ...providerBody, name: "existing", api_key: "", model_limits: updatedLimits } },
         writeRequests[3],
         writeRequests[4],
         writeRequests[5],
@@ -149,11 +153,36 @@ test("管理员可执行全部厂商写链，留空 API Key 仍保留原密钥",
         const response = await requestWrite(base, harness.adminToken, request);
         assert.equal(response.status, 200, `${request.method} ${request.path} 应允许管理员`);
       }
+      const list = await authed(base, harness.adminToken, "/api/providers");
+      assert.equal(list.status, 200);
+      const { items } = await list.json() as { items: Array<{ name: string; modelLimits: unknown }> };
+      assert.deepEqual(items.find((item) => item.name === providerBody.name)?.modelLimits, modelLimits);
       const detail = await authed(base, harness.adminToken, "/api/providers/1");
       assert.equal(detail.status, 200);
-      const body = await detail.json() as { hasApiKey: boolean; apiKeyMasked?: string };
+      const body = await detail.json() as { hasApiKey: boolean; apiKeyMasked?: string; modelLimits?: unknown };
       assert.equal(body.hasApiKey, true);
       assert.equal(body.apiKeyMasked, "exis****cret");
+      assert.deepEqual(body.modelLimits, updatedLimits);
+      const { model_limits: _limits, ...legacyBody } = providerBody;
+      const invalidCreate = await requestWrite(base, harness.adminToken, {
+        method: "POST", path: "/api/providers", body: { ...legacyBody, name: "missing-limits" },
+      });
+      assert.equal(invalidCreate.status, 400);
+      const oldUpdate = await requestWrite(base, harness.adminToken, {
+        method: "PUT", path: "/api/providers/1", body: { ...legacyBody, name: "existing", api_key: "" },
+      });
+      assert.equal(oldUpdate.status, 200);
+      const invalidUpdate = await requestWrite(base, harness.adminToken, {
+        method: "PUT", path: "/api/providers/1", body: { ...legacyBody, name: "existing", model_limits: {
+          "model-a": { ...modelLimits["model-a"], reviewMaxTokens: 8193 },
+        } },
+      });
+      assert.equal(invalidUpdate.status, 400);
+      const invalid = await invalidUpdate.json() as { error: string };
+      assert.match(invalid.error, /model-a/);
+      const after = await authed(base, harness.adminToken, "/api/providers/1");
+      const saved = await after.json() as { modelLimits?: unknown };
+      assert.deepEqual(saved.modelLimits, updatedLimits);
       assert.equal((await requestWrite(base, harness.adminToken, writeRequests[2])).status, 200);
     });
   } finally {

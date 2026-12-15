@@ -171,7 +171,9 @@
     <el-dialog v-model="dialogVisible" :title="editingId !== null ? '编辑厂商' : '新增厂商'"
       class="provider-editor-dialog" width="min(960px, calc(100vw - 32px))" top="4vh" destroy-on-close
       :close-on-click-modal="false" :close-on-press-escape="!saving" :show-close="!saving">
-      <el-form label-position="top" :disabled="saving || providerWritesBlocked" class="provider-editor-form" @submit.prevent="onSave">
+      <el-form label-position="top" :disabled="saving || providerWritesBlocked" class="provider-editor-form"
+        ref="providerFormRef" :model="modelLimitForm" inline-message scroll-to-error
+        :scroll-into-view-options="{ block: 'center' }" novalidate @submit.prevent="onSave">
         <section class="template-strip" aria-labelledby="provider-template-title">
           <div>
             <h3 id="provider-template-title">厂商模板</h3>
@@ -243,6 +245,7 @@
                 :reserve-keyword="false"
                 placeholder="输入模型 id 后回车，如 deepseek-chat"
                 class="full-width"
+                @change="setModels"
               >
                 <el-option v-for="model in form.models" :key="model" :label="model" :value="model" />
               </el-select>
@@ -261,6 +264,35 @@
               </div>
               <el-switch v-model="form.isDefault" aria-label="设为全局默认" />
             </div>
+          </section>
+
+          <section v-if="modelLimits.size" class="editor-block model-limits" aria-labelledby="provider-limits-title">
+            <div class="editor-block__head">
+              <h3 id="provider-limits-title">模型额度</h3>
+              <p>单位为 token。Pi 按初始预算评审，截断后可在模型和重试上限内逐次加倍。无法升额时尝试拆批。</p>
+              <p>直连模型自动匹配 Pi 目录。网关或未知模型请填写模型输出上限，否则只会拆批。</p>
+            </div>
+            <fieldset v-for="[model, limits] in modelLimits" :key="model" class="model-limit-row">
+              <legend>{{ model }}</legend>
+              <div class="model-limit-fields">
+                <el-form-item label="上下文窗口" :prop="[model, 'contextWindow']" :rules="requiredTokenCountRule">
+                  <el-input-number v-model="limits.contextWindow" :controls="false" />
+                </el-form-item>
+                <el-form-item label="初始评审输出预算" :prop="[model, 'reviewMaxTokens']" :rules="reviewBudgetRules(limits)">
+                  <el-input-number v-model="limits.reviewMaxTokens" :controls="false" />
+                </el-form-item>
+                <el-form-item label="模型输出上限（选填）" :prop="[model, 'maxOutputTokens']" :rules="tokenCountRule">
+                  <el-input-number v-model="limits.maxOutputTokens" :controls="false" />
+                </el-form-item>
+                <el-form-item label="重试上限（选填）" :prop="[model, 'autoMaxTokens']" :rules="retryLimitRules(limits)">
+                  <el-input-number v-model="limits.autoMaxTokens" :controls="false" placeholder="留空则不设单独上限" />
+                </el-form-item>
+              </div>
+              <div class="auto-adjust-setting">
+                <el-switch v-model="limits.autoAdjust" :aria-label="`${model} 自动调整预算和拆批`" />
+                <span>{{ limits.autoAdjust ? '自动调整预算和拆批。重试最多升额两次，可能增加耗时和费用。' : '固定预算。关闭自动升额和截断后的拆批。重新开启时沿用已保存的重试上限。' }}</span>
+              </div>
+            </fieldset>
           </section>
         </div>
       </el-form>
@@ -314,12 +346,13 @@
  * 由后端判定（见 providers.ts 的 looksMasked），避免掩码被当成新密钥写回。
  */
 import { computed, onMounted, reactive, ref } from "vue";
-import { ElMessage, ElMessageBox } from "element-plus";
+import { ElMessage, ElMessageBox, type FormInstance, type FormItemRule } from "element-plus";
 import { Delete, Edit, MoreFilled, Plus, Refresh, Star } from "@element-plus/icons-vue";
 import { api, isApiError } from "../api/client.ts";
 import { currentIsAdmin } from "../stores/auth.ts";
 import type {
   LlmApiKind,
+  LlmModelLimits,
   LlmProjectBinding,
   LlmProviderSummary,
   LlmProviderTemplate,
@@ -429,13 +462,66 @@ async function loadTemplates(): Promise<void> {
   }
 }
 
+type ModelLimitDraft = Partial<Record<Exclude<keyof LlmModelLimits, "autoAdjust">, number | null>> & { autoAdjust?: boolean };
+const modelLimits = ref(new Map<string, ModelLimitDraft>());
+const providerFormRef = ref<FormInstance>();
+// 使用对象和数组字段路径，让带点号的模型 ID 也能作为单个键读取。
+const modelLimitForm = computed(() => Object.fromEntries(modelLimits.value));
+const tokenCountRule: FormItemRule = {
+  type: "integer",
+  min: 1,
+  max: Number.MAX_SAFE_INTEGER,
+  message: "请填写正整数额度",
+};
+const requiredTokenCountRule: FormItemRule = { ...tokenCountRule, required: true };
+
+/** 只用合法的容量值比较预算，格式错误由对应字段提示。 */
+function modelCapacity({ contextWindow, maxOutputTokens }: ModelLimitDraft): number {
+  const bounds = [contextWindow, maxOutputTokens].filter((value): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0,
+  );
+  return Math.min(...bounds);
+}
+
+/** Pi 会把 Responses 请求预算提高到 16，表单拒绝无法按填写值执行的预算。 */
+function reviewBudgetRules(limits: ModelLimitDraft): FormItemRule[] {
+  return [requiredTokenCountRule, {
+    validator: (_rule, value: number) => {
+      if (form.api === "openai-responses" && value < 16) return new Error("Responses 协议的初始预算至少为 16 token");
+      if (value > modelCapacity(limits)) return new Error("初始预算不能超过上下文窗口或模型输出上限");
+      return true;
+    },
+  }];
+}
+
+/** 关闭自动调整后仍校验已填写的重试上限，以便重新开启时使用。 */
+function retryLimitRules(limits: ModelLimitDraft): FormItemRule[] {
+  return [tokenCountRule, {
+    validator: (_rule, value: number | null | undefined) => {
+      if (value == null) return true;
+      if (limits.reviewMaxTokens != null && value < limits.reviewMaxTokens) return new Error("重试上限不能低于初始预算");
+      if (value > modelCapacity(limits)) return new Error("重试上限不能超过上下文窗口或模型输出上限");
+      return true;
+    },
+  }];
+}
+
+/** 模型清单与额度草稿一起更新，只为当前清单保留字段。老配置未指定开关时与服务端一致。 */
+function setModels(models: readonly string[], previous: ReadonlyMap<string, ModelLimitDraft> = modelLimits.value): void {
+  form.models = [...new Set(models.map((model) => model.trim()).filter(Boolean))];
+  modelLimits.value = new Map(form.models.map((model) => [model, { autoAdjust: true, ...previous.get(model) }]));
+  if (!form.models.includes(form.defaultModel)) form.defaultModel = "";
+}
+
 /** 套用模板：预填 baseUrl、协议与常见模型；name 也给出建议值。 */
 function applyTemplate(template: LlmProviderTemplate): void {
+  const sameEndpoint = form.kind === template.kind && form.baseUrl === template.baseUrl && form.api === template.api;
+  const previous = sameEndpoint ? modelLimits.value : new Map<string, ModelLimitDraft>();
   form.kind = template.kind;
   form.label = template.label;
   form.api = template.api;
   form.baseUrl = template.baseUrl;
-  form.models = [...template.models];
+  setModels(template.models, previous);
   form.defaultModel = template.models[0] ?? "";
   // name 是 models.json 的 key，必须稳定可预测；编辑时不允许改。
   if (editingId.value === null) {
@@ -450,8 +536,7 @@ function resetForm(): void {
   form.baseUrl = "";
   form.apiKey = "";
   form.api = "openai-completions";
-  form.models = [];
-  form.defaultModel = "";
+  setModels([]);
   form.isDefault = false;
 }
 
@@ -472,14 +557,16 @@ function openEdit(provider: LlmProviderSummary): void {
   // 密钥不回显明文：留空即不修改。
   form.apiKey = "";
   form.api = provider.api;
-  form.models = [...provider.models];
+  setModels(provider.models, new Map(Object.entries(provider.modelLimits)));
   form.defaultModel = provider.defaultModel ?? "";
   form.isDefault = provider.isDefault;
   dialogVisible.value = true;
 }
 
+/** 同时保存模型清单和每个模型的预算，防止提交期间重复触发。 */
 async function onSave(): Promise<void> {
   if (!ensureProviderWritesAllowed()) return;
+  if (saving.value) return;
   if (!form.label.trim()) {
     ElMessage.warning("请填写展示名");
     return;
@@ -496,19 +583,29 @@ async function onSave(): Promise<void> {
     ElMessage.warning("至少配置一个模型");
     return;
   }
-  const payload = {
-    name: form.name.trim(),
-    label: form.label.trim(),
-    kind: form.kind,
-    base_url: form.baseUrl.trim(),
-    api_key: form.apiKey || undefined,
-    api: form.api,
-    models: form.models,
-    default_model: form.defaultModel || undefined,
-    is_default: form.isDefault,
-  };
   saving.value = true;
   try {
+    const valid = await providerFormRef.value?.validate().catch(() => false);
+    if (!valid) return;
+
+    const payload = {
+      name: form.name.trim(),
+      label: form.label.trim(),
+      kind: form.kind,
+      base_url: form.baseUrl.trim(),
+      api_key: form.apiKey || undefined,
+      api: form.api,
+      models: form.models,
+      model_limits: Object.fromEntries([...modelLimits.value].map(([id, limits]) => [id, {
+        contextWindow: limits.contextWindow,
+        reviewMaxTokens: limits.reviewMaxTokens,
+        maxOutputTokens: limits.maxOutputTokens ?? undefined,
+        autoAdjust: limits.autoAdjust,
+        autoMaxTokens: limits.autoMaxTokens ?? undefined,
+      }])),
+      default_model: form.defaultModel || undefined,
+      is_default: form.isDefault,
+    };
     if (editingId.value === null) {
       await api.post("/api/providers", payload);
       ElMessage.success("已新增厂商，models.json 已同步");
@@ -918,6 +1015,52 @@ onMounted(() => {
   margin-bottom: 18px;
 }
 
+.model-limits {
+  grid-column: 1 / -1;
+}
+
+.model-limit-row {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 8px 0 0;
+  border: 0;
+}
+
+.model-limit-row legend {
+  max-inline-size: 100%;
+  padding: 0;
+  font-family: var(--el-font-family);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  color: var(--el-text-color-primary);
+}
+
+.model-limit-fields {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0 16px;
+}
+
+.auto-adjust-setting {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: -6px 0 16px;
+  color: var(--el-text-color-regular);
+  font-size: var(--el-font-size-small);
+  line-height: 1.5;
+}
+
+@media (max-width: 860px) {
+  .model-limit-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.model-limit-fields :deep(.el-input-number) {
+  width: 100%;
+}
+
 .field-hint {
   display: block;
   width: 100%;
@@ -1029,8 +1172,13 @@ onMounted(() => {
 
 @media (max-width: 680px) {
   .provider-grid,
-  .provider-editor-grid {
+  .provider-editor-grid,
+  .model-limit-fields {
     grid-template-columns: 1fr;
+  }
+
+  .model-limit-fields :deep(.el-input-number) {
+    --el-component-size: 44px;
   }
 
   .editor-footer {

@@ -108,6 +108,34 @@ test("AI 厂商重排保留密钥留空、模板降级、删除回落与项目�
   }
 });
 
+test("模型额度保存独立保留自动调整开关和重试上限，留空时清除上限", () => {
+  const source = compact(providersSource);
+  const retryInput = source.match(/<el-input-number\b[^>]*v-model="limits\.autoMaxTokens"[^>]*>/)?.[0];
+  const limitPayload = source.match(/model_limits:\s*Object\.fromEntries\(.*?default_model:/)?.[0];
+
+  assert.match(source, /v-model="limits\.autoAdjust"/);
+  assert.ok(limitPayload, "提交应包含模型额度");
+  assert.match(limitPayload, /,\s*autoMaxTokens:\s*limits\.autoMaxTokens \?\? undefined\s*[,}]/, "关闭自动调整后仍应提交非空重试上限");
+  assert.ok(retryInput, "应提供重试上限输入框");
+  assert.doesNotMatch(retryInput, /:disabled="[^"]*autoAdjust/, "关闭自动调整时仍可清空重试上限");
+});
+
+test("模型额度校验将错误关联到对应输入并滚动到首个错误字段", () => {
+  const source = compact(providersSource);
+  const editorForm = source.match(/<el-form\b[^>]*class="provider-editor-form"[^>]*>/)?.[0];
+  assert.ok(editorForm, "应定位到厂商编辑表单");
+  assert.match(editorForm, /\bscroll-to-error\b/);
+  assert.match(editorForm, /\binline-message\b/);
+  assert.ok(/const valid = await providerFormRef\.value\?\.validate\(\).*?; if \(!valid\) return;/.test(source), "保存应等待校验通过");
+
+  for (const field of ["contextWindow", "reviewMaxTokens", "maxOutputTokens", "autoMaxTokens"]) {
+    const item = source.match(new RegExp(`<el-form-item\\b([^>]*)>\\s*<el-input-number\\b[^>]*v-model="limits\\.${field}"`))?.[1];
+    assert.ok(item, `${field} 应绑定表单项`);
+    assert.match(item, new RegExp(`:prop="\\[model, '${field}'\\]"`));
+    assert.match(item, /:rules=/);
+  }
+});
+
 test("两页把 768px 收敛为内部表格滚动和可重排工作区，不制造页面级横向溢出", () => {
   const prompts = compact(promptsSource);
   const providers = compact(providersSource);

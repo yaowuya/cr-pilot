@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createLogger } from "../../../src/shared/logger.ts";
-import { createAgentSession } from "@earendil-works/pi-coding-agent";
+import { AgentSession, createAgentSession } from "@earendil-works/pi-coding-agent";
 import type { RepositoryReadAccess, RepositoryToolCallEvent } from "../../../src/domain/repository-context.ts";
 
 const repositoryAccess: RepositoryReadAccess = {
@@ -150,6 +150,9 @@ test("官方 DeepSeek Flash 仓库评审兼容 thinking 工具续轮", async (t)
   const reasoning = "synthetic-private-reasoning";
   for (const fixture of [
     { name: "原样回传推理内容", thinking: "enabled", replay: reasoning },
+    { name: "动态升额保持 thinking 与工具续轮预算", thinking: "enabled", replay: reasoning, budget: 16_384 },
+    { name: "单次降级覆盖高推理设置但保留只读工具", thinking: "disabled", budget: 16_384, fallback: true, defaultThinkingLevel: "high" },
+    { name: "续轮推理被钩子重新开启时保留已完成工具轮的用量", thinking: "disabled", budget: 16_384, fallback: true, rewriteContinuation: true },
     { name: "沿用 SDK 默认选模时也兼容", defaultSelection: true, thinking: "enabled", replay: reasoning },
     { name: "模型未返回推理时保留空字段", thinking: "enabled", replay: "" },
     { name: "尊重显式关闭", thinking: "disabled", defaultThinkingLevel: "off" },
@@ -174,8 +177,20 @@ test("官方 DeepSeek Flash 仓库评审兼容 thinking 工具续轮", async (t)
       }));
       const requests: {
         model: string; thinking?: { type: string }; reasoning_effort?: string; tools?: unknown[];
+        max_tokens?: number; max_completion_tokens?: number;
         messages: { role: string; reasoning_content?: string; tool_call_id?: string }[];
       }[] = [];
+      if (fixture.rewriteContinuation) {
+        const sdkPrompt = AgentSession.prototype.prompt;
+        // 仓库模式禁用扩展，在工具续轮进入实际请求守卫前模拟同样的负载改写。
+        subtest.mock.method(AgentSession.prototype, "prompt", function (this: AgentSession, ...args: Parameters<AgentSession["prompt"]>) {
+          const checkPayload = this.agent.onPayload;
+          this.agent.onPayload = (payload, model) => checkPayload?.(
+            requests.length === 1 ? { ...payload as object, thinking: { type: "enabled" } } : payload, model,
+          );
+          return sdkPrompt.apply(this, args);
+        });
+      }
       subtest.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
         assert.equal(String(input instanceof Request ? input.url : input), `${baseUrl}/chat/completions`);
         requests.push(JSON.parse(String(init?.body)));
@@ -188,19 +203,30 @@ test("官方 DeepSeek Flash 仓库评审兼容 thinking 工具续轮", async (t)
         } : { role: "assistant", content: "合成评审正文" };
         const frame = (d: object, finish_reason: string | null) => JSON.stringify({
           id: "fixture", object: "chat.completion.chunk", created: 1, model,
+          ...(toolCall && fixture.rewriteContinuation ? { usage: { prompt_tokens: 50, completion_tokens: 3 } } : {}),
           choices: [{ index: 0, delta: d, finish_reason }],
         });
         return new Response(`data: ${frame(delta, null)}\n\ndata: ${frame({}, toolCall ? "tool_calls" : "stop")}\n\ndata: [DONE]\n\n`,
           { headers: { "content-type": "text/event-stream" } });
       });
       const lines: string[] = [];
-      const result = await createPiReviewer({ logger: createLogger("debug", (line) => lines.push(line)) }).review({
+      const pending = createPiReviewer({ logger: createLogger("debug", (line) => lines.push(line)) }).review({
         systemPrompt: "合成测试", code: "合成差异", signal: AbortSignal.timeout(5000),
         provider: fixture.defaultSelection ? undefined : "deepseek", model: fixture.defaultSelection ? undefined : model,
+        thinkingFallback: fixture.fallback,
+        budget: fixture.budget ? { baseUrl, api: "openai-completions", initialTokens: 8192, maxTokens: fixture.budget,
+          contextWindow: 128_000, ceiling: 32_768, autoAdjust: true } : undefined,
         repositoryContext: fixture.withoutTools ? undefined : repositoryAccess,
       });
+      if (fixture.rewriteContinuation) {
+        await assert.rejects(pending, { usage: { input: 50, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 53 } });
+        assert.deepEqual(requests.map((request) => request.thinking?.type), ["disabled"]);
+        return;
+      }
+      const result = await pending;
       assert.equal(result.text, "合成评审正文");
       assert.equal(requests.length, fixture.withoutTools ? 1 : 2);
+      if (fixture.budget) assert.deepEqual(requests.map((r) => r.max_tokens ?? r.max_completion_tokens), [16_384, 16_384]);
       assert.ok(requests.every((request) => request.model === model));
       assert.deepEqual(requests.map((request) => request.thinking?.type), requests.map(() => fixture.thinking));
       if (fixture.thinking === "enabled") {
@@ -227,6 +253,8 @@ test("真实 Pi 会话的空评审区分上游错误、输出截断和正常结�
   for (const fixture of [
     { stop: "error", kind: "reasoning_content_required", status: 400, detail: "reasoning_content must be passed back" },
     { stop: "error", kind: "context_limit", status: 400, detail: "prompt is too long" },
+    { stop: "error", kind: "context_limit", status: 400, detail: "input length and max_tokens exceed context limit" },
+    { stop: "error", kind: "context_limit", status: 400, detail: "input exceeds the context window" },
     { stop: "error", kind: "sdk_or_provider_error", streamError: "400 fixture-private-stream-error" },
     { stop: "length", kind: "output_truncated" },
     { stop: "stop", kind: "empty_response" },
@@ -266,6 +294,13 @@ test("真实 Pi 会话的空评审区分上游错误、输出截断和正常结�
       assert.doesNotMatch(lines.join("\n"), /HTTP状态码=|fixture-(?:private|api-key)|must be passed back|prompt is too long/);
     });
   }
+});
+
+test("上游明确报错后保留的半段文字不能成为评审结果", async () => {
+  const { session } = fakeSession("残缺的私有片段");
+  session.getTerminalDiagnostic = () => ({ stopReason: "error", errorKind: "sdk_or_provider_error" });
+  const reviewer = createPiReviewer({ sessionFactory: async () => session });
+  await assert.rejects(() => reviewer.review({ systemPrompt: "p", code: "x", signal: AbortSignal.timeout(5000) }), /未完成/);
 });
 
 test("createPiReviewer 在信号已中断时不创建会话直接失败", async () => {
@@ -415,4 +450,44 @@ test("createPiReviewer 透传会话实际 usage，并在缺失时不伪造零值
   const reviewerWithout = createPiReviewer({ sessionFactory: async () => withoutUsage.session });
   const resultWithout = await reviewerWithout.review({ systemPrompt: "P", code: "CODE", signal: AbortSignal.timeout(5000) });
   assert.equal(resultWithout.usage, undefined, "未提供 usage 时应保持 undefined，不能补 0");
+});
+
+test("Pi 自动压缩的模型用量只计一次，缺失时整个会话用量保持未知", async (t) => {
+  const agentDir = useFixtureAgentDir(t);
+  const baseUrl = "https://compaction.example.test/v1";
+  const model = "fixture-model";
+  writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: {
+    fixture: { baseUrl, api: "openai-completions", apiKey: "fixture-api-key", models: [{
+      id: model, name: model, input: ["text"], reasoning: false, contextWindow: 16_000, maxTokens: 1024,
+    }] },
+  } }));
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
+    compaction: { enabled: true, reserveTokens: 1000, keepRecentTokens: 1 },
+  }));
+  const reviewer = createPiReviewer();
+
+  for (const scenario of ["known", "missing", "failed"] as const) {
+    await t.test(scenario, async (subtest) => {
+      let requests = 0;
+      subtest.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+        assert.equal(String(input instanceof Request ? input.url : input), `${baseUrl}/chat/completions`);
+        requests += 1;
+        assert.ok(requests <= 2);
+        const compaction = requests === 2;
+        const content = compaction ? "合成压缩摘要" : "合成评审正文";
+        const usage = compaction
+          ? (scenario === "missing" ? undefined : { prompt_tokens: 1000, completion_tokens: 64, prompt_tokens_details: { cached_tokens: 100 } })
+          : { prompt_tokens: 15_200, completion_tokens: 40, prompt_tokens_details: { cached_tokens: 200 } };
+        const finishReason = compaction && scenario === "failed" ? "length" : "stop";
+        const frame = JSON.stringify({ id: `fixture-${requests}`, object: "chat.completion.chunk", created: 1, model, usage,
+          choices: [{ index: 0, delta: { content }, finish_reason: finishReason }] });
+        return new Response(`data: ${frame}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      });
+      const result = await reviewer.review({ provider: "fixture", model,
+        systemPrompt: "合成提示", code: "合成差异", signal: AbortSignal.timeout(5000) });
+      assert.equal(requests, 2);
+      assert.equal(result.text, "合成评审正文");
+      assert.deepEqual(result.usage, scenario === "known" ? { input: 15_900, output: 104, cacheRead: 300, cacheWrite: 0, totalTokens: 16_304 } : undefined);
+    });
+  }
 });

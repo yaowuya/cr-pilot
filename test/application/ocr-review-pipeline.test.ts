@@ -247,6 +247,7 @@ test("OCR 从现有厂商配置按项目绑定、Prompt 绑定、全局默认的
     return providers.create({
       name, label: name, isDefault, kind: "custom", baseUrl: `https://${name}.example/v1`,
       api: "openai-completions", apiKey: `${name}-test-key`, models: ["a", "b"], defaultModel: "a",
+      modelLimits: { a: { contextWindow: 32_000, reviewMaxTokens: 4096 }, b: { contextWindow: 32_000, reviewMaxTokens: 4096 } },
     });
   }
   const global = createProvider("global", true);

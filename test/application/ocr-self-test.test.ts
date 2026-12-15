@@ -23,10 +23,15 @@ test("OCR 自检按项目实际模型运行，并返回明确命中的建议和�
     const global = providers.create({
       name: "global", label: "Global", kind: "openai", api: "openai-completions", baseUrl: "https://models.example.com/v1",
       apiKey: "fixture-global-secret", models: ["global-model"], defaultModel: "global-model", isDefault: true,
+      modelLimits: { "global-model": { contextWindow: 32_000, reviewMaxTokens: 4096 } },
     });
     const project = providers.create({
       name: "project-ai", label: "Project", kind: "openai", api: "openai-completions", baseUrl: "https://models.example.com/v1",
       apiKey: "fixture-project-secret", models: ["project-model", "alt"], defaultModel: "project-model", isDefault: false,
+      modelLimits: {
+        "project-model": { contextWindow: 32_000, reviewMaxTokens: 4096 },
+        alt: { contextWindow: 32_000, reviewMaxTokens: 4096 },
+      },
     });
     prompts.create({ repository: "shop", projects: ["dev/shop"], systemPrompt: "strict", userPrompt: "{diffs_text}",
       providerId: project.id, model: "alt" });

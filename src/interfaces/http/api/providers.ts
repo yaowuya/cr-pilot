@@ -10,7 +10,7 @@
  * 当成新密钥写回，导致密钥被 `****` 覆盖。
  */
 import { Router, type RequestHandler } from "express";
-import type { LlmApiKind, LlmProviderRepository } from "../../../domain/llm-provider.ts";
+import { LlmModelLimitsError, type LlmApiKind, type LlmProviderRepository } from "../../../domain/llm-provider.ts";
 import { LLM_PROVIDER_TEMPLATES } from "../../../domain/llm-provider-templates.ts";
 
 /** 厂商路由依赖。 */
@@ -83,6 +83,7 @@ function readProviderInput(
       apiKey,
       api: api as LlmApiKind,
       models,
+      modelLimits: body.model_limits,
       defaultModel,
       isDefault: body.is_default === true || body.is_default === 1 || body.is_default === "1",
     },
@@ -151,7 +152,8 @@ export function createProvidersRouter(deps: ProvidersRouterDeps): Router {
       res.json({ id: created.id, name: created.name });
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : String(caught);
-      res.status(/已存在/.test(message) ? 409 : 500).json({ error: message });
+      const status = caught instanceof LlmModelLimitsError ? 400 : /已存在/.test(message) ? 409 : 500;
+      res.status(status).json({ error: message });
     }
   });
 
@@ -178,7 +180,8 @@ export function createProvidersRouter(deps: ProvidersRouterDeps): Router {
       res.json({ ok: true });
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : String(caught);
-      res.status(/已存在/.test(message) ? 409 : 500).json({ error: message });
+      const status = caught instanceof LlmModelLimitsError ? 400 : /已存在/.test(message) ? 409 : 500;
+      res.status(status).json({ error: message });
     }
   });
 

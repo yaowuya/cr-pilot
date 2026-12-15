@@ -24,6 +24,7 @@ const EXPECTED_PROVIDER: LlmProvider = {
   baseUrl: "https://llm.example/v1",
   api: "openai-responses",
   models: ["shared-model"],
+  modelLimits: { "shared-model": { contextWindow: 32_000, reviewMaxTokens: 4096 } },
   defaultModel: "shared-model",
   isDefault: true,
   createdAt: 1,

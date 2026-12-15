@@ -165,6 +165,16 @@ export interface PromptMeta {
 /** LLM 厂商协议类型。 */
 export type LlmApiKind = "openai-responses" | "openai-completions" | "anthropic-messages";
 
+/** 上下文窗口、Pi 单轮评审预算和可选的厂商上限，单位均为 token。 */
+export interface LlmModelLimits {
+  contextWindow: number;
+  reviewMaxTokens: number;
+  maxOutputTokens?: number;
+  /** 未设置时默认开启，重试上限只约束当前模型。 */
+  autoAdjust?: boolean;
+  autoMaxTokens?: number;
+}
+
 /** 厂商列表项（密钥只回掩码）。 */
 export interface LlmProviderSummary {
   id: number;
@@ -176,6 +186,7 @@ export interface LlmProviderSummary {
   apiKeyMasked?: string;
   api: LlmApiKind;
   models: string[];
+  modelLimits: Record<string, LlmModelLimits>;
   defaultModel?: string;
   isDefault: boolean;
   updatedAt: number;

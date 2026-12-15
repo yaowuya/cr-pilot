@@ -19,6 +19,7 @@ function providerInput(name: string, models: string[], overrides: Partial<LlmPro
     baseUrl: `https://${name}.example/v1`,
     api: "openai-responses",
     models,
+    modelLimits: Object.fromEntries(models.map((id) => [id, { contextWindow: 32_000, reviewMaxTokens: 4096 }])),
     isDefault: false,
     ...overrides,
   };
@@ -156,6 +157,7 @@ test("旧仓储替身没有窄项目解析方法时仍可安全使用 Prompt 选
     baseUrl: "https://prompt.example/v1",
     api: "openai-responses",
     models: ["prompt-default"],
+    modelLimits: { "prompt-default": { contextWindow: 32_000, reviewMaxTokens: 4096 } },
     defaultModel: "prompt-default",
     isDefault: false,
     createdAt: 1,

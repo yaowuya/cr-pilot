@@ -9,6 +9,7 @@ import type { DiscussionPosition } from "./inline-comment.ts";
 import type { RepositoryReadAccess, RepositoryReviewSnapshot, RepositoryToolCallEvent } from "./repository-context.ts";
 import type { ProjectAutoMergePolicy } from "./review-prompt.ts";
 import type { TokenUsage } from "./review-record.ts";
+import type { ModelCapabilities, ReviewBudget } from "./review-budget.ts";
 
 export type { DiscussionPosition };
 
@@ -96,6 +97,10 @@ export interface MergeRequestTask {
  * `pi-agent/models.json` 里的既有默认配置，保证老部署与未配置厂商时仍可运行。
  */
 export interface ReviewInput {
+  /** 本次尝试专用额度。未绑定厂商时保留 SDK 自身的模型配置。 */
+  budget?: ReviewBudget;
+  /** 只为本次重试显式关闭已确认模型的推理；不改厂商设置或后续会话。 */
+  thinkingFallback?: boolean;
   /** 可选的固定仓库只读能力；不能用任意本地目录替代。 */
   repositoryContext?: RepositoryReadAccess;
   /** 可选的工具元数据观察，不进入模型消息；实现方须隔离观察回调异常。 */
@@ -304,6 +309,8 @@ function sameAutoMergePolicy(left: AutoMergePolicy, right: AutoMergePolicy): boo
  * 超时由调用方按信号状态判定。测试可注入假实现。
  */
 export interface Reviewer {
+  /** 查询本地已验证的直连模型规格。自定义网关及不支持目录的评审器可返回未知。 */
+  getModelCapabilities?(target: { provider: string; model: string; api: string; baseUrl: string }): ModelCapabilities | undefined;
   review(input: ReviewInput): Promise<ReviewResult>;
 }
 

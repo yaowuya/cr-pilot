@@ -6,6 +6,9 @@ import type { LlmProviderInput } from "../../../src/domain/llm-provider.ts";
 
 /** 构造一个最小可用的厂商入参。 */
 function input(overrides: Partial<LlmProviderInput> = {}): LlmProviderInput {
+  const models = overrides.models ?? ["deepseek-chat", "deepseek-reasoner"];
+  const modelLimits = Object.fromEntries(models.map((id) => id.trim()).filter(Boolean)
+    .map((id) => [id, { contextWindow: 32_000, reviewMaxTokens: 4096 }]));
   return {
     name: "deepseek",
     label: "DeepSeek",
@@ -13,7 +16,8 @@ function input(overrides: Partial<LlmProviderInput> = {}): LlmProviderInput {
     baseUrl: "https://api.deepseek.com/v1",
     apiKey: "sk-test-0123456789",
     api: "openai-completions",
-    models: ["deepseek-chat", "deepseek-reasoner"],
+    models,
+    modelLimits,
     isDefault: false,
     ...overrides,
   };

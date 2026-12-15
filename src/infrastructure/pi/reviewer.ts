@@ -1,7 +1,10 @@
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Model } from "@earendil-works/pi-ai/compat";
+import type { Model, Usage } from "@earendil-works/pi-ai/compat";
+import { getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
+import { LLM_PROVIDER_TEMPLATES } from "../../domain/llm-provider-templates.ts";
+import { IncompleteReviewError, type ReviewBudget } from "../../domain/review-budget.ts";
 import {
   createAgentSession,
   DefaultResourceLoader,
@@ -36,6 +39,15 @@ interface PiTerminalDiagnostic {
   errorKind: "empty_response" | "output_truncated" | "tool_only" | "aborted" | "context_limit"
     | "reasoning_content_required" | "sdk_or_provider_error" | "unknown_stop_reason" | "assistant_missing";
   errorCodeHint?: number;
+  /** 末次响应对应的请求参数，不能把它与会话累计用量混淆。 */
+  requestMaxTokens?: number | null;
+  /** 来自实际请求体；未发送该字段时保持未知，不用设置项推定。 */
+  requestThinking?: "enabled" | "disabled";
+  /** 末轮的会话身份和请求体 model 都与受管直连 Flash 一致。 */
+  requestIsManagedFlash?: boolean;
+  inputTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
 }
 
 /** pi 会话的最小可替换面。只声明本服务用到的成员，测试可注入假实现。 */
@@ -44,7 +56,7 @@ export interface PiSessionLike {
   prompt(text: string): Promise<void>;
   /** 取最近一条助手消息的文本；没有助手消息时返回 undefined。 */
   getLastAssistantText(): string | undefined;
-  /** 仅返回可用于日志的终态分类，不返回 SDK 原始错误。 */
+  /** 仅返回可供重试决策和日志使用的分类与数值，不返回 SDK 原始错误。 */
   getTerminalDiagnostic?(): PiTerminalDiagnostic;
   /** 当前生效模型身份都来自实际会话，尚未选出模型时为 undefined。 */
   readonly model: { provider?: string; id: string; baseUrl?: string; api?: string } | undefined;
@@ -52,9 +64,9 @@ export interface PiSessionLike {
    * 本会话**全部**模型请求的 token 用量合计。
    *
    * 一次 `review` 对应一个新会话，因此这里等价于「本次评审的用量」；带仓库
-   * 工具时一次调用会有多轮计费请求，必须求和而不是只取最后一条。
-   * 可选：真实 AgentSession 有公开的 `messages`，由真实会话工厂适配；
-   * 测试替身可省略，缺失时按「无 usage 数据」处理而不是补 0。
+   * 工具时一次调用会有多轮计费请求，自动压缩也可能单独计费。已知在发送前
+   * 取消的请求计零，有任何可能计费的请求缺失用量则返回 undefined。
+   * 测试替身可省略此方法；真实实现通过 SDK 完成事件采集，不从剩余历史估算。
    */
   getUsage?(): TokenUsage | undefined;
   /** 请求中断并等当前模型/工具 idle；旧测试替身可省略，由 dispose 兜底。 */
@@ -76,6 +88,10 @@ export type PiSessionFactory = (options: {
   model?: string;
   /** 目标厂商的 provider key。 */
   provider?: string;
+  /** 当前尝试的独立预算，不能覆盖 SDK 兜底选出的其他模型。 */
+  budget?: ReviewBudget;
+  /** 仅对本次命中的直连模型关闭推理；解析目标变化时拒绝执行该次降级。 */
+  thinkingFallback?: boolean;
 }) => Promise<PiSessionLike>;
 
 /**
@@ -173,17 +189,43 @@ function readTrustedSettings(agentDir: string): Record<string, unknown> {
   } catch { return {}; }
 }
 
-/** 空文本保持原有失败契约；SDK 的最后一轮可能包含错误，分类仅写入诊断日志。 */
-export class EmptyReviewError extends Error {
+/** 保留原空文本错误的名称和消息，同时把可恢复的终态分类带回管线。 */
+export class EmptyReviewError extends IncompleteReviewError {
   override readonly name = "EmptyReviewError";
 }
+
+/** 仅信任精确的 HTTPS 接口。自定义路径、参数及凭据都可能改变实际网关和模型。 */
+function catalogEndpoint(value: string): string | undefined {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) return undefined;
+    return url.href.replace(/\/$/, "");
+  } catch { return undefined; }
+}
+
+/** 用已验证的端点、协议与模型查询 SDK 目录，不使用可编辑的厂商名或 models.json 中的预算。 */
+const getModelCapabilities: NonNullable<Reviewer["getModelCapabilities"]> = (target) => {
+  const endpoint = catalogEndpoint(target.baseUrl);
+  if (!endpoint) return undefined;
+  // 仅保留现有官方模板声明的 /v1 别名，不按主机名或模型名匹配其他路径。
+  const aliasProvider = LLM_PROVIDER_TEMPLATES.find((item) => item.api === target.api && item.baseUrl === endpoint)?.kind;
+  for (const provider of getBuiltinProviders()) {
+    const model = getBuiltinModels(provider).find((item) => item.id === target.model && item.api === target.api);
+    if (!model) continue;
+    const official = catalogEndpoint(model.baseUrl);
+    if (endpoint === official || (official && provider === aliasProvider && endpoint === `${official}/v1`)) {
+      return { contextWindow: model.contextWindow, maxOutputTokens: model.maxTokens };
+    }
+  }
+  return undefined;
+};
 
 /** SDK 错误正文可能回显凭据或请求内容；只产生固定分类与数字线索。 */
 function describeProviderError(detail: string): Pick<PiTerminalDiagnostic, "errorKind" | "errorCodeHint"> {
   // HTTP 错误和流内错误都可能以三位数字开头，SDK 没有独立传回 HTTP 状态。
   const prefix = /^\s*(?:HTTP\s+)?([45]\d{2})(?=[\s:]|$)/i.exec(detail)?.[1];
   const errorCodeHint = prefix === undefined ? undefined : Number(prefix);
-  if (/\bcontext_length_exceeded\b|maximum context length|prompt is too long/i.test(detail)) {
+  if (/\bcontext_length_exceeded\b|maximum context length|prompt is too long|input (?:length and max_tokens exceed context limit|exceeds the context window)/i.test(detail)) {
     return { errorKind: "context_limit", errorCodeHint };
   }
   if (/\breasoning_content\b/i.test(detail) && /\b(?:required|missing|must be passed)\b/i.test(detail)) {
@@ -220,8 +262,8 @@ export function buildUserMessage(code: string, context?: string): string {
  * 重复释放会打断 pi 自身的清理流程。信号在评审开始前就已中断时直接失败，
  * 不创建会话，避免为注定失败的请求分配资源。
  *
- * 空正文告警只记评审标识、固定分类和可选的错误码线索；不写 SDK 原始错误。
- * 生命周期日志不记录提示词或源码的正文。
+ * 终态异常只记录标识、分类和数值信息，绝不记录请求正文、推理文本或 SDK 原始错误。
+ * 输出不完整时抛出带原因的错误，让上层决定升额、拆批或终止。
  */
 export function createPiReviewer(options: { sessionFactory?: PiSessionFactory; logger?: Logger } = {}): Reviewer {
   const workspace = createIsolatedWorkspace();
@@ -229,7 +271,8 @@ export function createPiReviewer(options: { sessionFactory?: PiSessionFactory; l
   const logger = options.logger ?? createSilentLogger();
   logger.debug("已创建隔离工作目录", { cwd: workspace });
   return {
-    async review({ systemPrompt, code, context, signal, provider, model, repositoryContext, onRepositoryToolCall, diagnosticContext }) {
+    getModelCapabilities,
+    async review({ systemPrompt, code, context, signal, provider, model, budget, thinkingFallback, repositoryContext, onRepositoryToolCall, diagnosticContext }) {
       if (signal.aborted) {
         logger.debug("评审在开始前已中断，不创建会话");
         throw signal.reason ?? new Error("评审在开始前已被中断");
@@ -242,7 +285,7 @@ export function createPiReviewer(options: { sessionFactory?: PiSessionFactory; l
         厂商: provider ?? "默认",
         模型: model ?? "默认",
       });
-      const session = await sessionFactory({ systemPrompt, cwd: workspace, provider, model, repositoryContext, onRepositoryToolCall, signal });
+      const session = await sessionFactory({ systemPrompt, cwd: workspace, provider, model, budget, thinkingFallback, repositoryContext, onRepositoryToolCall, signal });
       let disposed = false;
       const disposeOnce = (): void => {
         if (disposed) return;
@@ -272,20 +315,37 @@ export function createPiReviewer(options: { sessionFactory?: PiSessionFactory; l
           throw signal.reason ?? new Error("评审已中断");
         }
         const text = session.getLastAssistantText()?.trim() ?? "";
-        if (!text) {
-          const diagnostic = session.getTerminalDiagnostic?.();
-          logger.warn("pi 空评审终态", {
-            项目ID: diagnosticContext?.projectId,
-            MR编号: diagnosticContext?.iid,
-            批次: diagnosticContext?.batch,
-            尝试次数: diagnosticContext?.attempt,
-            停止原因: diagnostic?.stopReason ?? "unknown",
-            错误类别: diagnostic?.errorKind ?? "terminal_unavailable",
-            SDK错误码线索: diagnostic?.errorCodeHint,
-          });
-          throw new EmptyReviewError("pi 返回了空评审文本");
-        }
+        const terminal = session.getTerminalDiagnostic?.();
+        const invalidTerminal = terminal?.stopReason === "toolUse" || (!text && terminal?.stopReason === "stop");
+        const limitReason = terminal?.errorKind === "output_truncated" || terminal?.errorKind === "context_limit" ? terminal.errorKind : undefined;
+        const reason = invalidTerminal ? "invalid_output" : limitReason;
+        // length 与停在工具调用阶段的响应都不完整，即使其中包含可见文本。
         const usage = session.getUsage?.();
+        const interrupted = terminal?.stopReason === "error" || terminal?.stopReason === "aborted";
+        const fields = { 项目ID: diagnosticContext?.projectId, MR编号: diagnosticContext?.iid,
+          批次: diagnosticContext?.batch, 尝试次数: diagnosticContext?.attempt };
+        if (!text || reason || interrupted) {
+          const matched = matchesBudgetTarget(session.model, { provider, model, budget });
+          const sent = matched ? terminal?.requestMaxTokens : null;
+          const exhausted = !text && reason === "output_truncated" && !thinkingFallback && terminal?.requestIsManagedFlash === true &&
+            typeof sent === "number" && sent === budget?.maxTokens && terminal.requestThinking === "enabled" &&
+            terminal.outputTokens === sent && terminal.reasoningTokens === sent;
+          logger.warn(text ? "pi 评审未完成" : "pi 空评审终态", {
+            ...fields,
+            停止原因: terminal?.stopReason ?? "unknown",
+            错误类别: terminal?.errorKind ?? "terminal_unavailable",
+            SDK错误码线索: terminal?.errorCodeHint,
+            厂商: session.model?.provider, 模型: session.model?.id,
+            模型输出上限: budget?.maxOutputTokens, 初始预算: budget?.initialTokens, 本次预算: budget?.maxTokens,
+            ...terminalRequestFields(terminal),
+          });
+          if (!text) throw new EmptyReviewError("pi 返回了空评审文本", reason, sent, usage, exhausted);
+          const message = reason === "output_truncated" ? "评审输出截断" : reason === "context_limit" ? "模型上下文不足" : "模型评审未完成";
+          throw new IncompleteReviewError(message, reason, sent, usage);
+        }
+        if (thinkingFallback) {
+          logger.info("pi 推理降级请求已返回文本", { ...fields, ...terminalRequestFields(terminal), 评审字数: text.length });
+        }
         logger.debug("pi 已返回", {
           评审字数: text.length,
           厂商: session.model?.provider ?? "unknown",
@@ -310,20 +370,61 @@ export function createPiReviewer(options: { sessionFactory?: PiSessionFactory; l
   };
 }
 
+/** 失败和降级诊断只记录请求模式与末轮用量，缺少推理明细时不猜正文消耗。 */
+function terminalRequestFields(terminal: PiTerminalDiagnostic | undefined) {
+  const output = terminal?.outputTokens;
+  const reasoning = terminal?.reasoningTokens;
+  return {
+    实际请求预算: terminal?.requestMaxTokens ?? "未知", 实际推理模式: terminal?.requestThinking ?? "未声明",
+    输入token: terminal?.inputTokens, 输出token: output, 推理token: reasoning,
+    非推理输出token: reasoning !== undefined && output !== undefined && reasoning <= output ? output - reasoning : undefined,
+  };
+}
+
 /** 仅识别已验证的官方 DeepSeek Flash；不能按模型名推定代理也支持相同协议。 */
-function isNativeDeepSeekFlash(model: Pick<Model<any>, "api" | "baseUrl" | "id">): boolean {
-  if (model.api !== "openai-completions" || model.id !== "deepseek-flash") return false;
-  try {
-    return new URL(model.baseUrl).origin === "https://api.deepseek.com";
-  } catch {
-    return false;
+function isNativeDeepSeekFlash(model: PiSessionLike["model"]): boolean {
+  if (model?.api !== "openai-completions" || model.id !== "deepseek-flash" || !model.baseUrl) return false;
+  const endpoint = catalogEndpoint(model.baseUrl);
+  return endpoint === "https://api.deepseek.com" || endpoint === "https://api.deepseek.com/v1";
+}
+
+/** 会话预算和推理开关都必须绑定同一个厂商、模型、地址和协议。 */
+function matchesBudgetTarget(model: PiSessionLike["model"], options: Pick<PiSessionFactoryInput, "provider" | "model" | "budget">): boolean {
+  return !!(model && options.budget && model.provider === options.provider && model.id === options.model &&
+    model.baseUrl === options.budget.baseUrl && model.api === options.budget.api);
+}
+
+type PiSessionFactoryInput = Parameters<PiSessionFactory>[0];
+
+const ZERO_USAGE: Readonly<TokenUsage> = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
+
+/** 仅在快照目标一致时覆盖额度；原键改用其他地址或协议时必须在创建会话前停止。 */
+function applySessionBudget(model: Model<any> | undefined, options: PiSessionFactoryInput): Model<any> | undefined {
+  const { budget } = options;
+  if (!model || !budget) return model;
+  if (matchesBudgetTarget(model, options)) {
+    return { ...model, maxTokens: budget.maxTokens, contextWindow: budget.contextWindow };
   }
+  if (model.provider === options.provider && model.id === options.model) {
+    // 不能让同一配置键悄悄绕过已用于分批的预算；未发送任何模型请求。
+    throw new IncompleteReviewError("配置模型的地址或协议已变更，取消本次评审", undefined, null, { ...ZERO_USAGE });
+  }
+  return model;
+}
+
+/** SDK 需要声明能力才会发送 thinking 字段；不写回目录或全局配置。 */
+function deepSeekThinkingModel(model: Model<any>, fallback: boolean | undefined): Model<any> {
+  return { ...model, reasoning: true, ...(fallback ? { thinkingLevelMap: { ...model.thinkingLevelMap, off: "off" } } : {}) };
 }
 
 /** 默认会话工厂：按已核实的 SDK 签名装配一次隔离的 pi 会话。 */
-async function createRealSession(options: Parameters<PiSessionFactory>[0]): Promise<PiSessionLike> {
+async function createRealSession(options: PiSessionFactoryInput): Promise<PiSessionLike> {
   const agentDir = getAgentDir();
-  const repositoryContext = options.repositoryContext;
+  const { repositoryContext, thinkingFallback } = options;
+  const configuredModel = applySessionBudget(await resolveModel(agentDir, options.provider, options.model), options);
+  const managedFlash = matchesBudgetTarget(configuredModel, options) && isNativeDeepSeekFlash(configuredModel);
+  if (thinkingFallback && !managedFlash) throw new IncompleteReviewError("已选模型变更，无法确认推理降级目标");
+  const thinkingLevel = thinkingFallback ? "off" : undefined;
   if (repositoryContext) {
     const settings = readTrustedSettings(agentDir);
     const openRepositorySession = (model: Model<any> | undefined) => {
@@ -335,10 +436,10 @@ async function createRealSession(options: Parameters<PiSessionFactory>[0]): Prom
           settings: nativeDeepSeekFlash ? { defaultThinkingLevel: "high", ...settings } : settings,
         }),
         // 仅在当前仓库会话声明能力，让 SDK 显式发送 thinking 并按原样回传 reasoning_content。
-        model: nativeDeepSeekFlash ? { ...model, reasoning: true } : model,
+        model: nativeDeepSeekFlash && model ? deepSeekThinkingModel(model, thinkingFallback) : model,
+        thinkingLevel,
       });
     };
-    const configuredModel = await resolveModel(agentDir, options.provider, options.model);
     let { session } = await openRepositorySession(configuredModel);
     const selectedModel = session.model;
     if (!configuredModel && selectedModel && isNativeDeepSeekFlash(selectedModel)) {
@@ -346,11 +447,16 @@ async function createRealSession(options: Parameters<PiSessionFactory>[0]): Prom
       session.dispose();
       ({ session } = await openRepositorySession(selectedModel));
     }
-    return withUsage(session);
+    return withUsage(session, options);
   }
-  const loader = new DefaultResourceLoader(
-    buildLoaderOptions({ prompt: options.systemPrompt, cwd: options.cwd, agentDir }),
-  );
+  // 受管直连会话沿用显式模型/全局偏好，默认开启；降级仅通过本次 SDK 参数覆盖。
+  const settingsManager = managedFlash ? SettingsManager.inMemory({
+    defaultThinkingLevel: "high", ...SettingsManager.create(options.cwd, agentDir).getSettings(),
+  }) : undefined;
+  const loader = new DefaultResourceLoader({
+    ...buildLoaderOptions({ prompt: options.systemPrompt, cwd: options.cwd, agentDir }),
+    settingsManager,
+  });
   await loader.reload();
   // agentDir 必须显式传给 createAgentSession：SDK 只有拿到 agentDir 才会读取该
   // 目录的 models.json / auth.json（否则走内置 catalog，容器的 $LLMGW_API_KEY
@@ -362,37 +468,110 @@ async function createRealSession(options: Parameters<PiSessionFactory>[0]): Prom
     sessionManager: SessionManager.inMemory(),
     // 按项目/全局配置选定模型（D-022）。解析失败时不传 model，退回 SDK 的
     // 默认选择（models.json 的 defaultModel），避免因为一条配置错误让评审直接失败。
-    model: await resolveModel(agentDir, options.provider, options.model),
+    model: managedFlash && configuredModel ? deepSeekThinkingModel(configuredModel, thinkingFallback) : configuredModel,
+    thinkingLevel,
+    settingsManager,
     // "all" 关闭内置、扩展与自定义工具；字符串枚举而非布尔值是 SDK 的实际签名。
     noTools: "all",
   });
-  return withUsage(session);
+  return withUsage(session, options);
+}
+
+/** 只提取适配器实际写入的推理开关，不存储整个负载。 */
+function requestedThinking(payload: unknown): PiTerminalDiagnostic["requestThinking"] {
+  if (!payload || typeof payload !== "object" || !("thinking" in payload)) return undefined;
+  const field = payload.thinking;
+  if (!field || typeof field !== "object" || !("type" in field)) return undefined;
+  return field.type === "enabled" || field.type === "disabled" ? field.type : undefined;
+}
+
+/** 只提取适配器真正设置的输出上限，不保留请求正文。某些凭据类型会省略上限。 */
+function requestedTokens(payload: unknown): number | null {
+  if (!payload || typeof payload !== "object") return null;
+  const body = payload as Record<string, unknown>;
+  const value = body.max_tokens ?? body.max_completion_tokens ?? body.max_output_tokens;
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+/** SDK 用全零表示未收到 usage，只有本地确认未发送才记已知零。 */
+function knownSdkUsage(usage: Usage | undefined): Usage | undefined {
+  return usage && usage.totalTokens > 0 ? usage : undefined;
 }
 
 /**
- * 给真实 AgentSession 补终态分类和 token 用量。
- *
- * 从 SDK 事件保留终态分类，从 `messages` 汇总 usage；abort/dispose/model
- * 不复制状态，仍由真实会话控制。
- *
- * 必须求和而不是只取最后一条：会话按「一次 review 一个新 session」创建，带仓库
- * 工具时一次调用会有多轮工具往返，每轮都是独立计费请求，只取最后一条会漏计。
+ * 通过 SDK 完成事件记录用量和终态。自动压缩生成摘要的请求只出现在压缩事件中，
+ * 和普通助手轮次各计一次，不再遍历可能被裁剪的历史消息。
  */
-function withUsage(session: AgentSession): PiSessionLike {
+function withUsage(session: AgentSession, target: Pick<PiSessionFactoryInput, "provider" | "model" | "budget" | "thinkingFallback">): PiSessionLike {
   let terminal: PiTerminalDiagnostic | undefined;
+  let sum: TokenUsage | undefined;
+  let missingUsage = false;
+  const addUsage = (usage: TokenUsage | undefined) => {
+    if (!usage) {
+      missingUsage = true;
+      return;
+    }
+    // 推理已包含在输出中，不重复累加。
+    sum ??= { ...ZERO_USAGE };
+    sum.input += usage.input;
+    sum.output += usage.output;
+    sum.cacheRead += usage.cacheRead;
+    sum.cacheWrite += usage.cacheWrite;
+    sum.totalTokens += usage.totalTokens;
+  };
   return {
     async prompt(text) {
       terminal = undefined;
-      // 自动压缩恢复可能从 messages 删除被截断的轮次；须在 SDK 完成消息时捕获。
+      // 每次工具续轮都可能因上下文缩小而收紧配额。仅观察这个会话，保留原有回调的返回值。
+      let requestMaxTokens: number | null = null;
+      let requestThinking: PiTerminalDiagnostic["requestThinking"];
+      let requestIsManagedFlash = false;
+      let rejectedBeforeSend = false;
+      const original = session.agent.onPayload;
+      session.agent.onPayload = async (payload, model) => {
+        const replacement = await original?.(payload, model);
+        const actual = replacement === undefined ? payload : replacement;
+        requestMaxTokens = requestedTokens(actual);
+        requestThinking = requestedThinking(actual);
+        // 扩展可以改写请求体 model。仅使用匹配到同一个受管模型的真实请求为降级提供证据。
+        requestIsManagedFlash = isNativeDeepSeekFlash(model) && matchesBudgetTarget(model, target) &&
+          typeof actual === "object" && actual !== null && "model" in actual && actual.model === model.id;
+        if (target.thinkingFallback && (!requestIsManagedFlash || requestThinking !== "disabled")) {
+          rejectedBeforeSend = true;
+          throw new Error("无法确认推理降级请求的模型或模式，取消请求");
+        }
+        return replacement;
+      };
+      let compactionStarted = false;
       const unsubscribe = session.subscribe((event) => {
-        if (event.type === "message_end" && event.message.role === "assistant") {
+        if (event.type === "compaction_start") compactionStarted = true;
+        if (event.type === "compaction_end") {
+          // SDK 也会用无结果的 end 报告未启动的溢出恢复；这不代表又发起了一次压缩。
+          if (event.result || compactionStarted) addUsage(knownSdkUsage(event.result?.usage));
+          compactionStarted = false;
+        }
+        if (event.type !== "message_end" || event.message.role !== "assistant") return;
+        if (rejectedBeforeSend) {
+          // SDK 为钩子拒绝生成错误消息；这一轮已知为零，但此前真实请求仍照常累计。
+          rejectedBeforeSend = false;
           terminal = describeTerminal(event.message);
+          addUsage(ZERO_USAGE);
+          return;
+        }
+        terminal = { ...describeTerminal(event.message), requestMaxTokens, requestThinking, requestIsManagedFlash };
+        const usage = knownSdkUsage(event.message.usage);
+        addUsage(usage);
+        if (usage) {
+          terminal.inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+          terminal.outputTokens = usage.output;
+          terminal.reasoningTokens = usage.reasoning || undefined;
         }
       });
       try {
         await session.prompt(text);
       } finally {
         unsubscribe();
+        session.agent.onPayload = original;
       }
     },
     getLastAssistantText: () => session.getLastAssistantText(),
@@ -400,27 +579,7 @@ function withUsage(session: AgentSession): PiSessionLike {
     model: session.model,
     abort: () => session.abort(),
     dispose: () => session.dispose(),
-    getUsage() {
-      const read = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
-      let found = false;
-      const sum: TokenUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
-      for (const raw of session.messages) {
-        const message = raw as { role?: unknown; usage?: unknown } | undefined;
-        if (!message || message.role !== "assistant") continue;
-        const usage = message.usage as {
-          input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown; totalTokens?: unknown;
-        } | undefined;
-        // 错误/中断的助手消息也可能没有 usage；跳过而不是记 0。
-        if (!usage) continue;
-        found = true;
-        sum.input += read(usage.input);
-        sum.output += read(usage.output);
-        sum.cacheRead += read(usage.cacheRead);
-        sum.cacheWrite += read(usage.cacheWrite);
-        sum.totalTokens += read(usage.totalTokens);
-      }
-      return found ? sum : undefined;
-    },
+    getUsage: () => !missingUsage && sum ? { ...sum } : undefined,
   };
 }
 
